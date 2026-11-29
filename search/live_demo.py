@@ -18,12 +18,15 @@ import time
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 ROOT = Path(__file__).resolve().parent
 TRAIN = ROOT.parent / "train"
 sys.path.insert(0, str(TRAIN))
 
 from select_models import find_all_weights, load_models, pick_models  # noqa: E402
+# The single source of truth for annotation-head grouping.
+from predict_image import group_predictions  # noqa: E402
 
 
 def main():
@@ -84,32 +87,39 @@ def main():
             break
 
         annotated = frame.copy()
+        predictions = []
+        boxes = []
         for task_name, model in models:
             color = task_color[task_name]
             results = model.predict(
                 frame, conf=args.conf, imgsz=args.imgsz, verbose=False
             )
-            for box in results[0].boxes:
-                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-                cls_id = int(box.cls[0])
-                conf = float(box.conf[0])
-                label = f"{task_name}: {model.names[cls_id]} {conf:.2f}"
-                cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
-                (tw, th), _ = cv2.getTextSize(
-                    label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1
-                )
-                y0 = max(0, y1 - th - 6)
-                cv2.rectangle(annotated, (x1, y0), (x1 + tw, y1), color, -1)
-                cv2.putText(
-                    annotated,
-                    label,
-                    (x1, max(th + 2, y1 - 4)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.55,
-                    (0, 0, 0),
-                    1,
-                    cv2.LINE_AA,
-                )
+            for result in results:
+                for box in getattr(result, "boxes", []):
+                    x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                    cls_id = int(box.cls[0])
+                    conf = float(box.conf[0])
+                    class_name = str(model.names[cls_id])
+                    predictions.append({
+                        "label": class_name, "confidence": conf, "task": task_name,
+                    })
+                    boxes.append(((x1, y1, x2, y2), color, class_name, conf))
+
+        # Group by annotation head once; boxes and overlay use the same view.
+        groups = group_predictions(predictions)
+        by_class = {}
+        for head_label, group in groups.items():
+            for item in group["values"]:
+                by_class.setdefault(item["label"], (head_label, item["display_value"]))
+        for (x1, y1, x2, y2), color, class_name, conf in boxes:
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+            head_label, value = by_class.get(class_name, (class_name, ""))
+            text = f"{head_label}: {value} {conf:.0%}" if value else f"{head_label} {conf:.0%}"
+            (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+            y0 = max(0, y1 - th - 6)
+            cv2.rectangle(annotated, (x1, y0), (x1 + tw + 4, y1), color, -1)
+            cv2.putText(annotated, text, (x1 + 2, max(th + 2, y1 - 4)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1, cv2.LINE_AA)
 
         now = time.time()
         fps = 1.0 / max(now - prev, 1e-6)
@@ -123,6 +133,29 @@ def main():
             (0, 255, 0),
             2,
         )
+
+        # Overlay: grouped heads only (one line per head, one per distinct value).
+        lines = []
+        for head_label, group in groups.items():
+            values = ", ".join(
+                f"{item['display_value']} {item['confidence']:.0%}"
+                for item in group["values"]
+            )
+            lines.append(f"{head_label}: {values}")
+        if lines:
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            lines = lines[:max(1, (annotated.shape[0] - 54) // 22)]
+            widths = [cv2.getTextSize(line, font, 0.55, 1)[0][0] for line in lines]
+            panel_w = max(1, min(annotated.shape[1] - 20, max(widths) + 24))
+            panel_h = min(annotated.shape[0] - 42, len(lines) * 22 + 12)
+            x0, y0 = 8, 42
+            roi = annotated[y0:y0 + panel_h, x0:x0 + panel_w]
+            annotated[y0:y0 + panel_h, x0:x0 + panel_w] = cv2.addWeighted(
+                roi, 0.55, np.zeros_like(roi), 0.45, 0
+            )
+            for i, line in enumerate(lines):
+                cv2.putText(annotated, line, (x0 + 8, y0 + 20 + i * 22),
+                            font, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
 
         cv2.imshow("raja_fashion live", annotated)
         key = cv2.waitKey(1) & 0xFF

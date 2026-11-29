@@ -188,6 +188,13 @@ The only dataset builder is `python build_dataset.py` (from `train/`). It writes
 override the defaults). `prepare_data.py` and `build_dataset_multi.py` have been
 removed — do not call them.
 
+**Greyscale augmentation (optional):** from `train/`, run
+`python build_greyscale_dataset.py` (or `--cli` for headless) to write 3-channel
+grey twins for train/val/test into `multi-models/dataset_grey/`, leaving the
+colour dataset untouched. Then `python train.py --greyscale` trains on both the
+colour images and the twins, merged into `multi-models/dataset_mixed/`. Without
+that flag, training is unchanged; `model_vN.meta.json` records `greyscale: true/false`.
+
 Standalone diagnosis still works: `python evaluate.py` opens a multi-select
 model picker; `python evaluate.py multi`, `--models ...` and `--all` cover the
 scripted paths. It reads `config.json`, the `multi.pt` alias and `dataset/` for

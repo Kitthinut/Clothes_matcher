@@ -10,6 +10,8 @@ Is the model overfitting, underfitting, or about right? And how accurate is it?
     python evaluate.py --models model_v1,model_v0  # compare versions
     python evaluate.py --all                       # every trained model
     python evaluate.py --cli                       # list available models, no GUI
+    python evaluate.py --models model_v1 --no-popup  # skip the plain-language result popup
+    python evaluate.py --models model_v1 --min-head-acc 0.75  # change the popup's 70% target
 
 Reads  runs/<task>/results.csv  (training curves) and re-scores the model on the
 train / val / test splits built by build_dataset.py. For a versioned model the
@@ -45,6 +47,11 @@ from select_models import (
     task_name,
 )
 
+# Shared annotation-head rules live in predict_image.py (the only hard-coded
+# mapping). Technical reports keep raw per-class metrics; the human-facing
+# popup / console summary use these grouped heads.
+from predict_image import format_grouped_heads, group_predictions
+
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT.parent / "data"
 MULTI = ROOT / "multi-models"
@@ -56,6 +63,10 @@ IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 GAP_DETECT, GAP_CLS = 0.15, 0.08        # train score - val score above this => overfitting
 LOW_DETECT, LOW_CLS = 0.40, 0.70        # val score below this (and train low too) => underfitting
 VAL_LOSS_RISE = 1.10                    # last val loss > 110% of its minimum => diverging
+
+# Minimum per-head accuracy demanded by the plain-language popup (0..1).
+DEFAULT_MIN_HEAD_ACC = 0.70
+EVALUATE_CONFIG = ROOT / "evaluate_config.json"
 
 # Printed at the TOP of every report so the numbers are self-explanatory.
 FORMULAS = {
@@ -157,6 +168,9 @@ def print_selected_summary(results):
         print(render(row))
     print(line)
     for result in results:
+        groups = grouped_head_accuracies(result)
+        if groups:
+            print(f"  {result.get('task', '?')} - grouped heads: {format_grouped_heads(groups)}")
         for warning in result.get("data_warnings") or []:
             print(f"  ! {result.get('task', '?')}: {warning}")
 
@@ -935,6 +949,410 @@ def format_selected_markdown(results):
     return "\n".join(lines) + "\n"
 
 
+# ---- plain-language result popup ----------------------------------------------
+# Everything in this section is for the human-facing popup only. The JSON and
+# Markdown reports keep their technical wording, formulas and tables untouched.
+PLAIN_VERDICTS = {
+    "GOOD FIT": "Looks healthy",
+    "OVERFITTING": "It memorized the practice photos too well",
+    "UNDERFITTING": "It has not learned enough yet",
+}
+PLAIN_UNKNOWN = "Not enough information to judge"
+
+PLAIN_LABELS = {
+    "spot": "How often it spots the right thing",
+    "f1": "Overall helpfulness",
+    "consistency": "How often its two checks agree",
+    "gap": "Practice score vs new-photo score",
+}
+
+
+def _as_float(value) -> float | None:
+    """Best-effort float, or None for missing / non-numeric values."""
+    try:
+        if value is None:
+            return None
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def plain_verdict(result) -> str:
+    """Everyday-language verdict; tolerates '(could still improve...)' suffixes."""
+    verdict = str(result.get("verdict") or "").strip().upper()
+    for prefix, text in PLAIN_VERDICTS.items():
+        if verdict.startswith(prefix):
+            return text
+    return PLAIN_UNKNOWN
+
+
+def weakest_head(result) -> str | None:
+    """Class/attribute with the lowest F1 or recall in per_class."""
+    rows = [row for row in (result.get("per_class") or [])
+            if isinstance(row, dict) and row.get("class")]
+    if not rows:
+        return None
+
+    def weakness(row):
+        values = [v for v in (_as_float(row.get("f1")), _as_float(row.get("recall")))
+                  if v is not None]
+        return min(values) if values else 1.0
+
+    return str(min(rows, key=weakness)["class"])
+
+
+def plain_why(result) -> str:
+    """One simple sentence explaining the verdict, derived from the reasons."""
+    verdict = plain_verdict(result)
+    reasons = " ".join(str(r) for r in (result.get("reasons") or [])).lower()
+    still_improving = "still rising" in reasons or "improving" in reasons
+    if verdict == PLAIN_VERDICTS["OVERFITTING"]:
+        if "bottomed" in reasons or "rose" in reasons:
+            return ("It kept getting better on the practice photos while "
+                    "new-photo results got worse.")
+        return "It scored much higher on the practice photos than on new ones."
+    if verdict == PLAIN_VERDICTS["UNDERFITTING"]:
+        if still_improving:
+            return ("It has not learned the pattern well yet, though it was "
+                    "still improving at the end.")
+        return "It scored low on both the practice photos and the new ones."
+    if verdict == PLAIN_VERDICTS["GOOD FIT"]:
+        if still_improving:
+            return ("Its practice and new-photo scores are close, and it was "
+                    "still improving at the end.")
+        return "Its practice and new-photo scores are close, so the pattern looks steady."
+    return "There is not enough training history to say how it compares."
+
+
+def plain_suggestions(result, weak=None) -> list[str]:
+    """Two or three short, actionable suggestions keyed off the verdict."""
+    verdict = plain_verdict(result)
+    if verdict == PLAIN_VERDICTS["OVERFITTING"]:
+        return [
+            "Add more photos, especially with different backgrounds and lighting.",
+            "Try fewer training rounds.",
+            "Use a smaller model.",
+        ]
+    if verdict == PLAIN_VERDICTS["UNDERFITTING"]:
+        return [
+            "Train longer.",
+            "Use a bigger model or sharper photos.",
+            f"Check the labels for {weak or 'that part'}.",
+        ]
+    if verdict == PLAIN_VERDICTS["GOOD FIT"]:
+        return ["Looks good — add more varied photos to make it even safer."]
+    return ["Check the results again once there is enough training history to judge."]
+
+
+def _plain_percent(value) -> str:
+    number = _as_float(value)
+    return "not available" if number is None else f"{number * 100:.0f}%"
+
+
+def _plain_gap(result) -> str:
+    """Describe the train-minus-val gap without the technical formula."""
+    gap = _as_float(result.get("gap_train_minus_val"))
+    if gap is None:
+        return "not available"
+    if abs(gap) < 0.005:
+        return "about the same"
+    points = round(abs(gap) * 100)
+    word = "point" if points == 1 else "points"
+    return f"practice is {points} {word} {'higher' if gap > 0 else 'lower'}"
+
+
+def load_min_head_accuracy(path=None) -> float:
+    """Minimum per-head accuracy for the plain popup, as a fraction (0..1).
+
+    Reads train/evaluate_config.json. A missing, malformed or out-of-range
+    file silently falls back to 0.70. A percent (e.g. 70) is also accepted.
+    """
+    config_path = Path(path) if path is not None else EVALUATE_CONFIG
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return DEFAULT_MIN_HEAD_ACC
+    value = _as_float(cfg.get("min_head_accuracy") if isinstance(cfg, dict) else None)
+    if value is None:
+        return DEFAULT_MIN_HEAD_ACC
+    if 1.0 < value <= 100.0:            # allow "70" to mean 70%
+        value /= 100.0
+    return value if 0.0 < value <= 1.0 else DEFAULT_MIN_HEAD_ACC
+
+
+def resolve_min_head_acc(override=None) -> float:
+    """CLI override when sane, else the config value, else the 0.70 default."""
+    default = load_min_head_accuracy()
+    if override is None:
+        return default
+    try:
+        value = float(override)
+    except (TypeError, ValueError):
+        return default
+    if 1.0 < value <= 100.0:
+        value /= 100.0
+    return value if 0.0 < value <= 1.0 else default
+
+
+def head_accuracies(result) -> list[tuple[str, float]]:
+    """Per-head accuracy-like scores (0..1) for the popup only.
+
+    Classifiers use the confusion matrix diagonal / row total when that matrix
+    is available, otherwise the per-class recall. Detectors use per-class mAP50
+    as an accuracy-like number (still reported as mAP50 in the technical MD).
+    """
+    rows = [row for row in (result.get("per_class") or [])
+            if isinstance(row, dict) and row.get("class")]
+    if not rows:
+        return []
+    cm = result.get("confusion_matrix")
+    labels = result.get("confusion_labels") or []
+    use_cm = (isinstance(cm, list) and len(labels) == len(cm)
+              and all(isinstance(row, list) for row in cm))
+    is_det = str(result.get("mode", "detect")) == "detect"
+    out = []
+    for row in rows:
+        name = str(row["class"])
+        value = None
+        if use_cm and name in labels:
+            idx = list(labels).index(name)
+            total = sum(float(v) for v in cm[idx])
+            if total > 0:
+                value = float(cm[idx][idx]) / total
+        if value is None:
+            value = _as_float(row.get("map50" if is_det else "recall"))
+        out.append((name, float(value) if value is not None else 0.0))
+    return out
+
+
+def grouped_head_accuracies(result) -> dict[str, dict]:
+    """Plain-view heads: (class, accuracy) collapsed onto annotation heads."""
+    return group_predictions([
+        {"label": name, "confidence": accuracy, "task": result.get("task")}
+        for name, accuracy in head_accuracies(result)
+    ])
+
+
+def grouped_heads_text(groups: dict[str, dict], *, min_acc=None,
+                       failing_only=False) -> str:
+    """'Top Neck: crew (90%), Pattern: plain (85%), dot (71%)' for popup/console."""
+    blocks = []
+    for label, group in groups.items():
+        items = group["values"]
+        if failing_only:
+            items = [item for item in items if item["confidence"] < min_acc]
+            if not items:
+                continue
+        values = ", ".join(
+            f"{item['display_value']} ({_plain_percent(item['confidence'])})"
+            for item in items
+        )
+        blocks.append(f"{label}: {values}" if values else label)
+    return ", ".join(blocks) if blocks else "none"
+
+
+def _plain_heading(result) -> str:
+    """Human verdict with a short technical label kept for context."""
+    verdict = str(result.get("verdict") or "").strip().upper()
+    plain = plain_verdict(result)
+    for key, label in (("OVERFITTING", "Overfitting"), ("UNDERFITTING", "Underfitting"),
+                       ("GOOD FIT", "Good fit")):
+        if verdict.startswith(key):
+            plain = plain[:1].lower() + plain[1:]
+            return f"{label} — {plain}"
+    return plain
+
+
+def plain_next_steps(result, heads, min_acc) -> list[str]:
+    """Two or three short actions tied to the verdict and to failing heads."""
+    verdict = plain_verdict(result)
+    lookup = dict(heads)
+    failing = [name for name, acc in heads if acc < min_acc]
+    steps = []
+    for name in failing[:2]:
+        steps.append(f"Add more photos of {name} from different angles — "
+                     f"the score drops there ({_plain_percent(lookup[name])}).")
+    if verdict == PLAIN_VERDICTS["OVERFITTING"]:
+        steps.append("Train fewer rounds — it is memorizing the practice photos.")
+    elif verdict == PLAIN_VERDICTS["UNDERFITTING"]:
+        steps.append("Train longer — it has not learned enough yet.")
+    elif verdict == PLAIN_VERDICTS["GOOD FIT"]:
+        steps.append("Keep adding varied photos — it is steady, and variety keeps it safe.")
+    if not steps:
+        steps.append("Add more new photos and check again — there is not enough history to judge.")
+    if len(steps) < 2:
+        steps.append("Add more varied photos from different angles — more data helps every head.")
+    return steps[:3]
+
+
+def _short_chart_label(name, width=14) -> str:
+    """Short, wrapped x-axis label so the bar chart stays readable."""
+    lines, current = [], ""
+    for word in str(name).split():
+        candidate = f"{current} {word}".strip()
+        if len(candidate) > width and current:
+            lines.append(current)
+            current = word
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    return "\n".join(lines[:3]) if lines else str(name)
+
+
+def build_score_compare_chart(results, min_acc) -> Path:
+    """Write a per-head test-accuracy bar chart with a target line; return its path.
+
+    Touches no report files: only score_compare.png under
+    train/runs/evaluation_selected/ is written. Safe to call from tests.
+    """
+    out_dir = ROOT / "runs" / "evaluation_selected"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "score_compare.png"
+
+    results = [r for r in (results or []) if isinstance(r, dict)]
+    heads = []
+    for result in results:
+        for name, group in grouped_head_accuracies(result).items():
+            label = name if len(results) == 1 else f"{result.get('task', '?')}: {name}"
+            heads.append((label, group["confidence"]))
+
+    fig, ax = plt.subplots(figsize=(max(6.0, min(16.0, 1.15 * len(heads) + 2.5)), 4.6))
+    try:
+        if heads:
+            values = [acc * 100 for _, acc in heads]
+            bars = ax.bar(range(len(heads)), values, color="#4c78a8")
+            if hasattr(ax, "bar_label"):
+                ax.bar_label(bars, labels=[f"{v:.0f}%" for v in values], padding=3, fontsize=9)
+            ax.set_xticks(range(len(heads)))
+            ax.set_xticklabels([_short_chart_label(name) for name, _ in heads],
+                               rotation=30, ha="right", fontsize=9)
+        target = float(min_acc) * 100
+        ax.axhline(target, color="#d62728", linestyle="--", linewidth=1.5,
+                   label=f"target {target:.0f}%")
+        ax.set_ylim(0, 100)
+        ax.set_ylabel("accuracy (%)")
+        ax.set_xlabel("head")
+        ax.set_title("Score Compare — head accuracy on test photos")
+        ax.grid(axis="y", alpha=0.25)
+        ax.legend(loc="lower right", fontsize=9)
+        fig.tight_layout()
+        fig.savefig(path, dpi=130)
+    finally:
+        plt.close(fig)
+    return path
+
+
+def build_plain_summary(results, min_acc=None) -> str:
+    """Pure function: result dicts -> plain-English popup text.
+
+    For every model it writes the five user-facing sections: verdict heading,
+    all heads with percentages, heads below the requirement, overall accuracy,
+    Score Compare and 'What to do next & Why'. Only verdicts, metric numbers and
+    class names are used: no weight paths, raw technical reasons, formulas or
+    annotation bodies reach this text.
+    """
+    results = [r for r in (results or []) if isinstance(r, dict)]
+    if not results:
+        return "No results to summarize."
+    min_acc = load_min_head_accuracy() if min_acc is None else float(min_acc)
+    target_text = f"{min_acc * 100:.0f}%"
+
+    lines = []
+    for result in results:
+        groups = grouped_head_accuracies(result)
+        heads = [(label, group["confidence"]) for label, group in groups.items()]
+        lines += [f"--- {result.get('task', '?')} ---", _plain_heading(result)]
+        lines.append("These Heads needs more photos: " + (
+            grouped_heads_text(groups) if groups else "not enough detail"
+        ))
+        lines.append("Not suiting the requirement of at least " + target_text + " accuracy: " + (
+            grouped_heads_text(groups, min_acc=min_acc, failing_only=True)
+        ))
+        lines.append(f"Overall Accuracy: {_plain_percent(headline_score(result)[1])}")
+        lines.append(f"Score Compare: chart below (one bar per head; dashed line = {target_text} target)")
+        lines.append("What to do next & Why:")
+        lines.append(f"  - Why: {plain_why(result)}")
+        lines += [f"  - {step}" for step in plain_next_steps(result, heads, min_acc)]
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def show_result_popup(summary_text, chart_path=None):
+    """Show the plain-language summary and Score Compare chart in one window.
+
+    Best-effort throughout: no tkinter, no display or a failed image load just
+    returns without raising. The technical console output and report.md/json are
+    already written at that point.
+    """
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+
+        root = tk.Tk()
+    except Exception:
+        return
+
+    try:
+        root.title("raja_fashion - Evaluation results")
+        root.geometry("660x620")
+        root.minsize(460, 400)
+        root.configure(bg="#eef1f5")
+        try:
+            ttk.Style(root).theme_use("clam")
+        except tk.TclError:
+            pass
+
+        header = ttk.Frame(root, padding=(18, 14, 18, 6))
+        header.pack(fill="x")
+        ttk.Label(header, text="How did the models do?",
+                  font=("Segoe UI", 14, "bold")).pack(anchor="w")
+        ttk.Label(header, text="Plain words only - the full technical report is in report.md",
+                  foreground="#667085").pack(anchor="w", pady=(2, 0))
+
+        # Score Compare chart is a bonus: text still shows if embedding fails.
+        if chart_path:
+            try:
+                from PIL import ImageTk
+                with Image.open(chart_path) as source:
+                    picture = source.copy()
+                picture.thumbnail((600, 300))
+                photo = ImageTk.PhotoImage(picture)
+                chart_frame = ttk.Frame(root, padding=(18, 4, 18, 4))
+                chart_frame.pack(fill="x")
+                chart_label = ttk.Label(chart_frame, image=photo)
+                chart_label.image = photo    # keep a reference alive
+                chart_label.pack(anchor="center")
+            except Exception:
+                pass
+
+        body = ttk.Frame(root, padding=(18, 6, 18, 10))
+        body.pack(fill="both", expand=True)
+        text = tk.Text(body, wrap="word", font=("Segoe UI", 11), bg="white",
+                       relief="flat", highlightthickness=1, highlightbackground="#d9dfe8",
+                       padx=10, pady=8)
+        scroll = ttk.Scrollbar(body, command=text.yview)
+        text.config(yscrollcommand=scroll.set)
+        text.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="left", fill="y")
+        text.insert("1.0", summary_text)
+        text.config(state="disabled")
+
+        footer = ttk.Frame(root, padding=(18, 6, 18, 14))
+        footer.pack(fill="x")
+        ttk.Button(footer, text="Close", command=root.destroy).pack(side="right")
+        root.bind("<Escape>", lambda _event: root.destroy())
+        root.mainloop()
+    except Exception:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+        return
+
+
 def run_selected(argv):
     """CLI for multi-model evaluation (selection popup / --all / --models)."""
     ap = argparse.ArgumentParser(description="Evaluate selected Raja-Fashion models")
@@ -943,10 +1361,16 @@ def run_selected(argv):
     ap.add_argument("--all", action="store_true", help="Evaluate every trained model")
     ap.add_argument("--select", action="store_true", help="Use the popup picker (default when no flags)")
     ap.add_argument("--cli", action="store_true", help="List available models and exit")
+    ap.add_argument("--no-popup", action="store_true",
+                    help="Skip the plain-language result popup (for scripts/CI)")
     ap.add_argument("--split", default="test", choices=["val", "test"],
                     help="held-out split: test by default (falls back to val if empty)")
     ap.add_argument("--device", type=str, default=None)
+    ap.add_argument("--min-head-acc", type=float, default=None,
+                    help="minimum per-head accuracy for the popup, e.g. 0.70 "
+                         "(default: train/evaluate_config.json)")
     args = ap.parse_args(argv)
+    min_acc = resolve_min_head_acc(args.min_head_acc)
 
     found = find_all_weights()
     if args.cli:
@@ -1013,6 +1437,9 @@ def run_selected(argv):
     (out / "report.md").write_text(format_selected_markdown(results), encoding="utf-8")
     print_selected_summary(results)
     print(f"\nWrote {out / 'report.md'} and {out / 'report.json'}\n")
+    if not args.no_popup:
+        chart_path = build_score_compare_chart(results, min_acc)
+        show_result_popup(build_plain_summary(results, min_acc), chart_path)
 
 
 # ---- single task (original CLI) ----------------------------------------------
@@ -1020,9 +1447,15 @@ def run_single_task(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument("task")
     ap.add_argument("--weights")
+    ap.add_argument("--no-popup", action="store_true",
+                    help="Skip the plain-language result popup (for scripts/CI)")
     ap.add_argument("--split", default="test", choices=["val", "test"], help="held-out split for final statistics")
     ap.add_argument("--device")
+    ap.add_argument("--min-head-acc", type=float, default=None,
+                    help="minimum per-head accuracy for the popup, e.g. 0.70 "
+                         "(default: train/evaluate_config.json)")
     args = ap.parse_args(argv)
+    min_acc = resolve_min_head_acc(args.min_head_acc)
 
     is_version = is_version_name(args.task)
     is_multi = args.task == "multi" or is_version
@@ -1163,6 +1596,15 @@ def run_single_task(argv):
     print(f"   {'class':<16}{'n':>6}{'prec':>8}{'recall':>8}{'F1':>8}")
     for r in per_class:
         print(f"   {r['class']:<16}{r['n']:>6}{r['precision']:>8.3f}{r['recall']:>8.3f}{r['f1']:>8.3f}")
+    grouped = grouped_head_accuracies(report)
+    if grouped:
+        print("\n   Head summary (grouped by annotation head)")
+        for label, group in grouped.items():
+            values = ", ".join(
+                f"{item['display_value']} {_plain_percent(item['confidence'])}"
+                for item in group["values"]
+            )
+            print(f"   {label}: {values}")
     if cm is not None:
         print("\n   Confusion matrix (rows = true, cols = predicted)")
         print("   " + " " * 14 + "".join(f"{n[:8]:>9}" for n in cm_names))
@@ -1180,6 +1622,9 @@ def run_single_task(argv):
     if has_curves:
         saved += f" and {out / 'curves.png'}"
     print(f"\n  Saved: {saved}\n")
+    if not args.no_popup:
+        chart_path = build_score_compare_chart([report], min_acc)
+        show_result_popup(build_plain_summary([report], min_acc), chart_path)
 
 
 def main(argv=None):

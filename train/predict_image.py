@@ -30,6 +30,220 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent
 
 
+# ---- shared annotation-head grouping ------------------------------------------
+# This is the ONLY place where the head rules are hard-coded. Every result
+# viewer (predict_image / evaluate / evaluate_labels / live_demo) imports these
+# helpers so predictions are always reported by annotation head, never as three
+# repeated "pattern" lines.
+SCHEMA_PATH = ROOT.parent / "annotate" / "labeling_config" / "schema.yaml"
+
+# Fallback only when schema.yaml is missing/unreadable.
+_FALLBACK_REGIONS = {
+    "top": ["length", "button", "neck", "pattern", "sleeve_left", "sleeve_right"],
+    "bottom": ["length", "pattern", "fit"],
+}
+_HEAD_TITLES = {
+    "length": "Length", "button": "Button", "neck": "Neck", "pattern": "Pattern",
+    "sleeve_left": "Sleeves L", "sleeve_right": "Sleeves R", "sleeve": "Sleeve",
+    "fit": "Fit", None: "Other",
+}
+# Single-choice heads keep only the most confident value per garment/head.
+# Pattern (and any unrecognised head) may keep several distinct values.
+_SINGLE_CHOICE = {
+    "neck", "length", "button", "fit", "sleeve", "sleeve_left", "sleeve_right",
+}
+_VALUE_DISPLAY = {
+    "none": "No-button", "half": "Half-button", "down": "Button-down",
+    "off_shoulder": "Off shoulders", "not_crew": "not crew",
+}
+# Older single-task models emit bare values ("crew", "short", "skinny"); their
+# task name supplies the otherwise missing head / garment.
+_TASK_HINTS = {
+    "neck_type": ("top", "neck"), "neck_crew": ("top", "neck"),
+    "top_length": ("top", "length"), "bottom_length": ("bottom", "length"),
+    "sleeve_length": ("top", "sleeve"), "bottom_fit": ("bottom", "fit"),
+}
+
+
+def _head_schema() -> dict:
+    """Regions/heads derived from annotate/labeling_config/schema.yaml."""
+    regions: dict[str, list[str]] = {}
+    try:
+        import yaml
+        data = yaml.safe_load(SCHEMA_PATH.read_text(encoding="utf-8")) or {}
+        for garment, names in (data.get("regions") or {}).items():
+            names = [str(name) for name in (names or [])]
+            if names:
+                regions[str(garment)] = names
+    except Exception:
+        regions = {}
+    if not regions:
+        regions = {key: list(value) for key, value in _FALLBACK_REGIONS.items()}
+    parents: dict[str, set[str]] = {}
+    for garment, names in regions.items():
+        for name in names:
+            parents.setdefault(name, set()).add(garment)
+    order = []
+    for garment in ("top", "bottom", *[g for g in regions if g not in ("top", "bottom")]):
+        for name in regions.get(garment, []):
+            pair = (name, garment)
+            if pair not in order:
+                order.append(pair)
+    return {"regions": regions, "parents": parents, "order": order}
+
+
+def _as_confidence(value) -> float:
+    """Confidence as 0..1 (also accepts a 0..100 percentage)."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if number > 1.0 and number <= 100.0:
+        number /= 100.0
+    return number if number == number else 0.0
+
+
+def _display_value(value: str) -> str:
+    text = str(value or "")
+    return _VALUE_DISPLAY.get(text, text.replace("_", " "))
+
+
+def _parse_head_class(name, garment=None, task=None, attribute=None,
+                      schema=None) -> tuple[str | None, str | None, str]:
+    """Split a dataset class name into (garment, head, value).
+
+    Examples: neck_crew -> (top, neck, crew); sleeve_left_long ->
+    (top, sleeve_left, long); bottom_fit_skinny -> (bottom, fit, skinny).
+    Unknown garments are left as None instead of being invented.
+    """
+    schema = schema or _head_schema()
+    text = str(name or "").strip().lower().replace("-", "_")
+    if garment not in ("top", "bottom"):
+        garment = None
+    parts = text.split("_")
+    if parts and parts[0] in ("top", "bottom"):
+        if garment is None:
+            garment = parts[0]
+        parts = parts[1:]
+    joined = "_".join(parts)
+
+    head, value = None, joined
+    for region in sorted(schema["parents"], key=len, reverse=True):
+        if joined == region:
+            head, value = region, ""
+            break
+        if joined.startswith(region + "_"):
+            head, value = region, joined[len(region) + 1:]
+            break
+    if head is None:
+        # "sleeve" is an attribute in the schema but not a region name.
+        if joined.startswith("sleeve_"):
+            head, value = "sleeve", joined[len("sleeve_"):]
+
+    if head is None and task:
+        hint = _TASK_HINTS.get(str(task).strip().lower())
+        if hint:
+            if garment is None:
+                garment = hint[0]
+            head, value = hint[1], joined or text
+    if head is None and attribute:
+        attr = str(attribute).strip().lower()
+        if attr in schema["parents"]:
+            head = attr
+            if garment is None and len(schema["parents"][attr]) == 1:
+                garment = next(iter(schema["parents"][attr]))
+
+    if head is None:
+        head, value = None, text
+    if head is not None and garment is None:
+        known = schema["parents"].get(head, set())
+        if len(known) == 1:
+            garment = next(iter(known))
+    return garment, head, str(value or "").strip("_")
+
+
+def _group_label(garment: str | None, head: str | None) -> str:
+    title = _HEAD_TITLES.get(head, str(head).replace("_", " ").title() if head else "Other")
+    if head in ("sleeve_left", "sleeve_right"):
+        return title if garment in (None, "top") else f"{garment.title()} {title}"
+    return f"{garment.title()} {title}" if garment else title
+
+
+def group_predictions(predictions: list[dict]) -> dict[str, dict]:
+    """Group raw predictions by annotation head.
+
+    Each input dict needs a name (label/name/cls/class), a confidence
+    (confidence/conf) and may carry garment/task/attribute hints. Dedup is by
+    (garment, head, value) keeping the highest confidence; single-choice heads
+    keep only their single best value; pattern keeps every distinct value.
+    Returns display-label -> group dict, in stable schema order.
+    """
+    schema = _head_schema()
+    best: dict[tuple, dict] = {}
+    for prediction in predictions or []:
+        if not isinstance(prediction, dict):
+            continue
+        name = (prediction.get("label") or prediction.get("name")
+                or prediction.get("cls") or prediction.get("class"))
+        if not name or not str(name).strip():
+            continue
+        garment, head, value = _parse_head_class(
+            name,
+            garment=prediction.get("garment") or prediction.get("object"),
+            task=prediction.get("task"),
+            attribute=prediction.get("attribute"),
+            schema=schema,
+        )
+        confidence = _as_confidence(
+            prediction.get("confidence", prediction.get("conf", prediction.get("accuracy", 0.0)))
+        )
+        key = (garment, head, value)
+        entry = {
+            "garment": garment, "head": head, "value": value,
+            "display_value": _display_value(value),
+            "confidence": confidence, "label": str(name),
+        }
+        previous = best.get(key)
+        if previous is None or confidence > previous["confidence"]:
+            best[key] = entry
+
+    by_head: dict[tuple, list[dict]] = {}
+    for entry in best.values():
+        by_head.setdefault((entry["garment"], entry["head"]), []).append(entry)
+
+    order = {(head, garment): i for i, (head, garment) in enumerate(schema["order"])}
+    rank = {"top": 0, "bottom": 1, None: 2}
+    groups: dict[str, dict] = {}
+    keys = sorted(by_head, key=lambda k: (
+        rank.get(k[0], 3), order.get((k[1], k[0]), 999), str(k[1])
+    ))
+    for garment, head in keys:
+        entries = sorted(by_head[(garment, head)],
+                         key=lambda item: (-item["confidence"], item["value"]))
+        multi = head not in _SINGLE_CHOICE
+        if not multi:
+            entries = entries[:1]
+        label = _group_label(garment, head)
+        groups[label] = {
+            "label": label, "head": head, "garment": garment, "multi": multi,
+            "confidence": entries[0]["confidence"] if entries else 0.0,
+            "values": entries,
+        }
+    return groups
+
+
+def format_grouped_heads(groups: dict[str, dict], *, show_confidence=True) -> str:
+    """One readable line per head: 'Top Neck: crew (90%)'."""
+    lines = []
+    for label, group in groups.items():
+        parts = []
+        for item in group["values"]:
+            value = item["display_value"] or "-"
+            parts.append(f"{value} ({item['confidence']:.0%})" if show_confidence else value)
+        lines.append(f"{label}: {', '.join(parts) if parts else '-'}")
+    return "; ".join(lines) if lines else "none"
+
+
 def _load_select_models():
     """Load select_models.py from the same folder (reliable on Windows)."""
     import importlib.util
@@ -166,58 +380,83 @@ def predict_detections(models, img, conf=0.25, imgsz=640, weight_paths=None) -> 
     return detections
 
 
+def detection_groups(detections: list[dict]) -> dict[str, dict]:
+    """Raw detections -> grouped annotation heads (shared by every view)."""
+    return group_predictions([
+        {
+            "label": d.get("cls"), "confidence": d.get("conf", 0.0),
+            "task": d.get("task"), "garment": d.get("garment"),
+        }
+        for d in detections
+    ])
+
+
 def detection_rows(detections: list[dict]) -> list[tuple[str, ...]]:
-    """Rows for both the Tk panel and the console: label, confidence, weights."""
+    """Rows for both the Tk panel and the console: head, value, confidence."""
+    groups = detection_groups(detections)
     rows = []
-    for i, d in enumerate(detections, 1):
-        xyxy = d.get("xyxy")
-        box = f"[{','.join(str(v) for v in xyxy)}]" if xyxy else "-"
-        rows.append((str(i), d["task"], d["cls"], f"{d['conf']:.0%}",
-                     d.get("weights", "-"), box))
+    for i, (label, group) in enumerate(groups.items(), 1):
+        values = ", ".join(
+            f"{item['display_value']} ({item['confidence']:.0%})"
+            for item in group["values"]
+        ) or "-"
+        names = {item["label"] for item in group["values"]}
+        related = [d for d in detections if d.get("cls") in names]
+        weights = ", ".join(sorted({str(d.get("weights", "-")) for d in related})) or "-"
+        box = related[0].get("xyxy") if related else None
+        box_text = f"[{','.join(str(v) for v in box)}]" if box else "-"
+        rows.append((str(i), label, values, f"{group['confidence']:.0%}",
+                     weights, box_text))
     return rows
 
 
 def detection_text(detections: list[dict]) -> str:
     """Readable detection summary (shared by the Tk panel and the CLI popup)."""
-    lines = ["=" * 64, "  DETECTION SUMMARY", "=" * 64]
-    if not detections:
+    lines = ["=" * 64, "  DETECTION SUMMARY - grouped by annotation head", "=" * 64]
+    groups = detection_groups(detections)
+    if not detections or not groups:
         lines.append("  (none)")
     else:
+        lines.append(f"  {len(detections)} detection(s) -> {len(groups)} head(s)")
+        lines.append("")
+        for label, group in groups.items():
+            lines.append(f"  {label}:")
+            for item in group["values"]:
+                bar = "█" * max(1, int(item["confidence"] * 20))
+                lines.append(f"    - {item['display_value']:<18} {item['confidence']:>4.0%}  {bar}")
+        lines.append("")
+        lines.append("  Details (head | value | conf | weights | box):")
         for row in detection_rows(detections):
             lines.append(
-                f"  #{row[0]:<3} {row[1]} -> {row[2]}   {row[3]:>4}  "
+                f"    #{row[0]:<3} {row[1]:<18} {row[2]:<34} {row[3]:>4}  "
                 f"weights={row[4]}  box={row[5]}"
             )
-        lines.append("")
-        counts: dict[str, list[float]] = {}
-        for d in detections:
-            counts.setdefault(f"{d['task']} / {d['cls']}", []).append(d["conf"])
-        lines.append("  By label:")
-        for key, confs in sorted(counts.items()):
-            avg = sum(confs) / len(confs)
-            bar = "█" * max(1, int(avg * 20))
-            lines.append(f"  {key:<28} n={len(confs)}  conf≈{avg:.0%}  {bar}")
     lines.append("=" * 64)
     return "\n".join(lines)
 
 
 def draw_boxes(img, detections: list[dict]):
-    """Draw numbered boxes on the photo; the numbers match the results panel."""
+    """Draw boxes labelled with their grouped annotation head (not raw class spam)."""
     annotated = img.copy()
     font = cv2.FONT_HERSHEY_SIMPLEX
-    for i, d in enumerate(detections, 1):
+    schema = _head_schema()
+    for d in detections:
         if not d.get("xyxy"):
             continue
         x1, y1, x2, y2 = d["xyxy"]
         color = d["color"]
         cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 3)
-        tag = str(i)
-        (tw, th), _ = cv2.getTextSize(tag, font, 0.9, 2)
-        y0 = max(0, y1 - th - 10)
-        cv2.rectangle(annotated, (x1, y0), (x1 + tw + 10, y1), color, -1)
+        garment, head, value = _parse_head_class(
+            d.get("cls"), garment=d.get("garment"), task=d.get("task"), schema=schema
+        )
+        tag = f"{_group_label(garment, head)}: {_display_value(value) or '-'} {d['conf']:.0%}"
+        scale = 0.55
+        (tw, th), _ = cv2.getTextSize(tag, font, scale, 1)
+        y0 = max(0, y1 - th - 8)
+        cv2.rectangle(annotated, (x1, y0), (x1 + tw + 8, y1), color, -1)
         cv2.putText(
-            annotated, tag, (x1 + 5, max(th + 2, y1 - 6)),
-            font, 0.9, (0, 0, 0), 2, cv2.LINE_AA,
+            annotated, tag, (x1 + 4, max(th + 2, y1 - 5)),
+            font, scale, (0, 0, 0), 1, cv2.LINE_AA,
         )
     return annotated
 
@@ -253,63 +492,44 @@ def save_prediction(canvas, image_path: Path, save_path=None) -> Path:
 
 
 def _summary_panel(detections: list, width: int, height: int):
-    """Right-side panel: numbered list + confidence bars."""
-    import numpy as np
-
+    """Right-side panel: one block per annotation head + confidence bars."""
     panel = np.full((height, width, 3), 30, dtype=np.uint8)
     font = cv2.FONT_HERSHEY_SIMPLEX
 
-    cv2.putText(panel, "DETECTION SUMMARY", (16, 32), font, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
+    cv2.putText(panel, "GROUPED BY HEAD", (16, 32), font, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
     cv2.line(panel, (16, 42), (width - 16, 42), (80, 80, 80), 1)
 
-    if not detections:
+    groups = detection_groups(detections)
+    if not groups:
         cv2.putText(panel, "No detections", (16, 80), font, 0.6, (180, 180, 180), 1, cv2.LINE_AA)
         return panel
 
     y = 70
-    cv2.putText(panel, f"Total: {len(detections)} box(es)", (16, y), font, 0.55, (200, 200, 200), 1, cv2.LINE_AA)
-    y += 28
+    cv2.putText(panel, f"{len(detections)} boxes -> {len(groups)} heads",
+                (16, y), font, 0.5, (200, 200, 200), 1, cv2.LINE_AA)
+    y += 26
 
-    for i, d in enumerate(detections, 1):
-        if y > height - 80:
+    bar_x0, bar_x1 = 16, width - 16
+    for label, group in groups.items():
+        if y > height - 40:
             cv2.putText(panel, "...", (16, y), font, 0.5, (150, 150, 150), 1, cv2.LINE_AA)
             break
-        color = d["color"]
-        # number badge
-        cv2.rectangle(panel, (16, y - 16), (40, y + 4), color, -1)
-        cv2.putText(panel, str(i), (22, y), font, 0.5, (0, 0, 0), 1, cv2.LINE_AA)
-        # text
-        line = f"{d['task']}  →  {d['cls']}"
-        cv2.putText(panel, line, (50, y), font, 0.5, (240, 240, 240), 1, cv2.LINE_AA)
+        cv2.putText(panel, label, (16, y), font, 0.55, (255, 220, 120), 1, cv2.LINE_AA)
         y += 18
-        # confidence bar
-        bar_x0, bar_x1 = 50, width - 20
-        bar_w = int((bar_x1 - bar_x0) * max(0.0, min(1.0, d["conf"])))
-        cv2.rectangle(panel, (bar_x0, y - 6), (bar_x1, y + 2), (60, 60, 60), -1)
-        cv2.rectangle(panel, (bar_x0, y - 6), (bar_x0 + bar_w, y + 2), color, -1)
-        cv2.putText(panel, f"{d['conf']:.0%}", (bar_x1 - 42, y), font, 0.4, (200, 200, 200), 1, cv2.LINE_AA)
-        y += 22
-
-    # Mini chart: count per class
-    y += 10
-    if y < height - 40:
-        cv2.line(panel, (16, y), (width - 16, y), (80, 80, 80), 1)
-        y += 24
-        cv2.putText(panel, "By label", (16, y), font, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
-        y += 20
-        counts: dict[str, int] = {}
-        for d in detections:
-            key = f"{d['task']}:{d['cls']}"
-            counts[key] = counts.get(key, 0) + 1
-        max_c = max(counts.values()) if counts else 1
-        for key, c in sorted(counts.items(), key=lambda x: -x[1]):
-            if y > height - 16:
+        for item in group["values"]:
+            if y > height - 24:
                 break
-            cv2.putText(panel, f"{key}  x{c}", (16, y), font, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
-            bx0 = 16
-            bw = int((width - 40) * (c / max_c))
-            cv2.rectangle(panel, (bx0, y + 4), (bx0 + bw, y + 12), (100, 180, 255), -1)
-            y += 28
+            cv2.putText(panel, item["display_value"], (bar_x0, y), font, 0.45,
+                        (235, 235, 235), 1, cv2.LINE_AA)
+            y += 14
+            bar_w = int((bar_x1 - bar_x0) * max(0.0, min(1.0, item["confidence"])))
+            cv2.rectangle(panel, (bar_x0, y - 6), (bar_x1, y + 2), (60, 60, 60), -1)
+            cv2.rectangle(panel, (bar_x0, y - 6), (bar_x0 + bar_w, y + 2),
+                          (100, 180, 255), -1)
+            cv2.putText(panel, f"{item['confidence']:.0%}", (bar_x1 - 42, y),
+                        font, 0.4, (200, 200, 200), 1, cv2.LINE_AA)
+            y += 22
+        y += 6
 
     return panel
 
@@ -410,17 +630,17 @@ def run_gui():
 
     right = ttk.Frame(pane, padding=4)
     pane.add(right, weight=2)
-    ttk.Label(right, text="Detections — label · confidence · weights",
+    ttk.Label(right, text="Results by annotation head — value · confidence",
               font=("Segoe UI", 10, "bold")).pack(anchor="w")
     tree_frame = ttk.Frame(right)
     tree_frame.pack(fill="both", expand=True, pady=(6, 0))
     tree = ttk.Treeview(
         tree_frame,
-        columns=("n", "model", "label", "conf", "weights", "box"),
+        columns=("n", "head", "value", "conf", "weights", "box"),
         show="headings", height=16,
     )
     for col, heading, width in (
-        ("n", "#", 34), ("model", "Model", 110), ("label", "Class", 150),
+        ("n", "#", 34), ("head", "Head", 120), ("value", "Value(s)", 190),
         ("conf", "Conf.", 62), ("weights", "Weights", 110), ("box", "Box", 160),
     ):
         tree.heading(col, text=heading)
@@ -461,7 +681,8 @@ def run_gui():
         for i, row in enumerate(rows):
             tree.insert("", "end", values=row, tags=("odd",) if i % 2 else ())
         show_photo(canvas)
-        status(f"{len(detections)} detection(s) · saved {out_path}")
+        status(f"{len(detection_groups(detections))} head(s) from {len(detections)} "
+               f"detection(s) · saved {out_path}")
 
     def finish_error(exc):
         state["busy"] = False
@@ -566,15 +787,21 @@ def run_cli(args):
     print(f"\nImage: {image_path}")
     print(f"Resize: {ow}x{oh} → {nw}x{nh} (4:3 letterbox, long side={args.imgsz})")
     print(f"Models: {', '.join(n for n, _ in models)}")
-    print("Detections:")
+    print("Detections (grouped by annotation head):")
 
     detections = predict_detections(models, img, conf=args.conf, imgsz=args.imgsz,
                                     weight_paths=weight_paths)
+    groups = detection_groups(detections)
+    if not groups:
+        print("  (none)")
+    for label, group in groups.items():
+        values = ", ".join(
+            f"{item['display_value']} {item['confidence']:.0%}" for item in group["values"]
+        )
+        print(f"  {label}: {values}")
     for d in detections:
         x1, y1, x2, y2 = d["xyxy"] or (0, 0, 0, 0)
-        print(f"  {d['task']}: {d['cls']}  conf={d['conf']:.2f}  box=[{x1},{y1},{x2},{y2}]")
-    if not detections:
-        print("  (none)")
+        print(f"    box [{x1},{y1},{x2},{y2}] <- {d['task']}:{d['cls']} ({d['conf']:.2f})")
 
     canvas = compose_canvas(detections, img)
     out = save_prediction(canvas, image_path, save_path=args.save)

@@ -6,6 +6,7 @@
     python train.py --cli --epochs 50 --batch 8
     python train.py --fresh               # ignore old versions, start from yolo11n.pt
     python train.py --version model_v0    # continue from a specific version
+    python train.py --greyscale           # mix in grey twins from dataset_grey
 
 Every successful run writes a new version under ``train/multi-models/``:
 
@@ -45,6 +46,8 @@ SPLITS = ("train", "val", "test")
 BASE_MODEL = "yolo11n.pt"
 FRESH = "fresh base"
 VERSION_RE = re.compile(r"^model_v(\d+)\.pt$")
+GREY_DATASET_NAME = "dataset_grey"
+MIXED_DATASET_NAME = "dataset_mixed"
 
 
 # Dataset building lives exclusively in build_dataset.py (imported above).
@@ -205,6 +208,81 @@ def sync_aliases(out: Path, weights: Path) -> None:
             shutil.copy2(weights, alias)
         except OSError as exc:
             print(f"Warning: could not update alias {alias}: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Greyscale augmentation: merge colour dataset + grey twins for training
+# ---------------------------------------------------------------------------
+
+def unique_filename(name: str, used: set[str]) -> str:
+    """Return a filename not in ``used`` (grey twins must stay unique)."""
+    if name not in used:
+        used.add(name)
+        return name
+    stem, suffix = Path(name).stem, Path(name).suffix
+    n = 2
+    while f"{stem}_{n}{suffix}" in used:
+        n += 1
+    candidate = f"{stem}_{n}{suffix}"
+    used.add(candidate)
+    return candidate
+
+
+def write_merged_yaml(source_yaml: Path, mixed: Path) -> Path:
+    """Copy data.yaml (same classes) with ``path`` pointing at the merged set."""
+    try:
+        import yaml
+    except ImportError as exc:
+        sys.exit(f"PyYAML is required to copy data.yaml: {exc}")
+    if not source_yaml.is_file():
+        sys.exit(f"Dataset data.yaml not found: {source_yaml}")
+    try:
+        data = yaml.safe_load(source_yaml.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        sys.exit(f"Could not read {source_yaml}: {exc}")
+    if not isinstance(data, dict):
+        sys.exit(f"Invalid data.yaml (expected a mapping): {source_yaml}")
+    data["path"] = str(mixed.resolve())
+    dest = mixed / "data.yaml"
+    dest.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    return dest
+
+
+def merge_grey_dataset(source_ds: Path, grey_ds: Path, out: Path) -> Path:
+    """Build ``out/dataset_mixed`` with BOTH colour images and grey twins.
+
+    Rebuilt from scratch on every greyscale run. Images and labels are copied
+    verbatim with unique filenames; data.yaml is copied from the colour dataset
+    and repointed at the merged folder.
+    """
+    mixed = out / MIXED_DATASET_NAME
+    if mixed.exists():
+        shutil.rmtree(mixed)
+    for split in SPLITS:
+        img_dir = mixed / "images" / split
+        label_dir = mixed / "labels" / split
+        img_dir.mkdir(parents=True, exist_ok=True)
+        label_dir.mkdir(parents=True, exist_ok=True)
+        used: set[str] = set()
+        roots = (
+            (source_ds / "images" / split, source_ds / "labels" / split),
+            (grey_ds / "images" / split, grey_ds / "labels" / split),
+        )
+        for images_root, labels_root in roots:
+            if not images_root.is_dir():
+                continue
+            for image in sorted(images_root.iterdir()):
+                if not image.is_file():
+                    continue
+                name = unique_filename(image.name, used)
+                shutil.copy2(image, img_dir / name)
+                label = labels_root / (image.stem + ".txt")
+                if label.is_file():
+                    shutil.copy2(label, label_dir / (Path(name).stem + ".txt"))
+    write_merged_yaml(source_ds / "data.yaml", mixed)
+    return mixed
 
 
 # ---------------------------------------------------------------------------
@@ -381,7 +459,8 @@ def train_model(start_weights, data_yaml: Path, out: Path, tag: str,
 # ---------------------------------------------------------------------------
 
 def build_plan_summary(names, regions, report, cur_fp, old_fp, new_paths,
-                       relabeled_paths, old_name, old_eval, start_choice) -> str:
+                       relabeled_paths, old_name, old_eval, start_choice,
+                       greyscale: bool = False) -> str:
     images = report.get("images") or {}
     verdict = (old_eval or {}).get("overfit_verdict", "n/a")
     raw = (old_eval or {}).get("verdict", "")
@@ -390,6 +469,7 @@ def build_plan_summary(names, regions, report, cur_fp, old_fp, new_paths,
         f"  classes : {len(names)}   regions: {len(regions)}",
         f"  images  : train={images.get('train', 0)}  "
         f"val={images.get('val', 0)}  test={images.get('test', 0)}",
+        f"  greyscale included : {'yes' if greyscale else 'no'}",
         f"  split   : {report.get('split_percent', {})}",
         f"  fingerprint : {fingerprint_text(cur_fp)}",
         f"  previous    : {fingerprint_text(old_fp)}",
@@ -615,6 +695,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--square", action="store_true",
                     help="force square training (default rect=True, 4:3 letterbox)")
+    ap.add_argument("--greyscale", action="store_true",
+                    help=f"include grey twins from {GREY_DATASET_NAME} "
+                         "(build them first with build_greyscale_dataset.py)")
     ap.add_argument("--split", choices=("test", "val"), default="test",
                     help="held-out split used by evaluate.py")
     ap.add_argument("--cli", "--yes", action="store_true", dest="cli",
@@ -639,6 +722,15 @@ def main(argv=None) -> None:
     if not data_dir.is_dir():
         sys.exit(f"Data folder not found: {data_dir} (override with --data).")
 
+    greyscale = bool(args.greyscale)
+    grey_ds = out / GREY_DATASET_NAME
+    if greyscale and not grey_ds.is_dir():
+        sys.exit(
+            f"--greyscale requested but no greyscale dataset found at {grey_ds}.\n"
+            "Run 'python build_greyscale_dataset.py' from train/ first, then "
+            "re-run 'python train.py --greyscale'."
+        )
+
     base_value = base_weights_value(args.model)
     versions = discover_versions(out)
     latest = latest_version(versions)
@@ -654,6 +746,9 @@ def main(argv=None) -> None:
         sys.exit("No usable labeled region boxes found. Check --data and schema.yaml.")
 
     ds = out / "dataset"
+    if greyscale:
+        ds = merge_grey_dataset(ds, grey_ds, out)
+        print(f"Greyscale twins included -> {ds}")
     entries = dataset_entries(ds)
     fp = fingerprint_of(entries)
     new_paths, relabeled_paths = changed_images(entries, previous_entries)
@@ -693,7 +788,7 @@ def main(argv=None) -> None:
         f"none (fresh base: {args.model})")
     summary = build_plan_summary(
         names, regions, report, fp, previous_fp, new_paths, relabeled_paths,
-        old_label, old_eval, start_choice,
+        old_label, old_eval, start_choice, greyscale=greyscale,
     )
 
     if not args.cli:
@@ -743,6 +838,7 @@ def main(argv=None) -> None:
         "fingerprint_entries": entries,
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "base_model": args.model,
+        "greyscale": greyscale,
         "params": params,
         "evaluation": None,
     }
