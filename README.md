@@ -38,7 +38,7 @@ raja_fashion/
 │   ├── tasks.yaml             # Legacy per-task definitions (individual models)
 │   ├── build_dataset.py       # ONLY dataset builder: JSON → shared 70/15/15 YOLO dataset
 │   ├── train.py               # ONLY trainer: dataset build + versioned multi-attribute YOLO
-│   ├── evaluate.py            # Model picker + accuracy/F1/consistency/verdict reports
+│   ├── tester.py               # Combined tester: box/label diagnosis, metrics, reports
 │   ├── predict_image.py       # GUI: upload a photo → boxes + labelled confidence panel
 │   ├── select_models.py       # Shared popup / CLI model picker
 │   ├── datasets/              # Legacy per-task datasets (git-ignored)
@@ -59,7 +59,7 @@ raja_fashion/
 ```
 
 **One script per job.** `build_dataset.py` is the only dataset builder,
-`train.py` is the only trainer, `evaluate.py` is the only evaluator and
+`train.py` is the only trainer, `tester.py` is the only evaluator and
 `predict_image.py` is the photo GUI. The old `prepare_data.py` and
 `build_dataset_multi.py` helpers were **removed**; their functionality lives in
 `build_dataset.py` (which exposes `build_multi_dataset` / `SCHEMA_PATH`).
@@ -78,7 +78,7 @@ flowchart TD
     F --> G[YOLO dataset]
     G --> H[train.py: versioned multi detector]
     H --> I[model_vN.pt weights]
-    I --> J[evaluate.py]
+    I --> J[tester.py]
     J --> K{Good fit?}
     K -->|No| C
     K -->|Yes| L[search.py / live_demo.py]
@@ -115,15 +115,15 @@ python train.py --epochs 80 --batch 16
 python build_dataset.py
 
 # 6. Diagnose the latest version (also run automatically after training)
-python evaluate.py multi
+python tester.py model_v1                # use your version name
 
 # 6b. Diagnose the models you select (popup picker, all, or explicit list).
 #     With no arguments a multi-select popup lists individual, versioned and
 #     legacy-multi weights; the held-out split is TEST by default.
-python evaluate.py
-python evaluate.py --all
-python evaluate.py --models model_v1,model_v0 --split test
-python evaluate.py --cli                 # list available models, no GUI
+python tester.py
+python tester.py --all
+python tester.py model_v1 model_v2 --splits train,val,test
+python tester.py --cli                   # list available models, no GUI
 
 # 7. Test a photo in the GUI: "Upload picture…" (top-left) + model picker.
 #    Detected labels, confidence and weights appear in the results panel.
@@ -142,10 +142,16 @@ python live_demo.py
 
 There is **one** trainer: **`python train.py`** from `train/`. There is no
 separate individual-training path. Each run rebuilds the combined detection
-dataset from every sidecar under `data/**/*.json` and trains one YOLO model for
-all labeled regions in one pass. Classes are `<region>_<value>` strings such as
-`neck_crew`, `sleeve_left_long` and `bottom_fit_skinny`, derived from
-`schema.yaml`. Training always uses the **full current dataset**.
+dataset from every sidecar under `data/**/*.json`. Classes are `<region>_<value>`
+strings such as `neck_crew`, `sleeve_left_long` and `bottom_fit_skinny`, derived
+from `schema.yaml`. A category popup (grouped by head, with labelled-image
+counts) asks which classes to train: checked by default at **>= 70 images**, but
+**OK / Cancel is always required**; unticked classes are excluded. The filtered
+dataset with remapped class ids is written to `multi-models/dataset_selected/`.
+If a base version is selected, its old classes stay checked/disabled and newly
+ticked ones are appended (incremental). Every run writes
+`multi-models/model_vN.categories.json` (`model`, `classes`, `trained_heads` with
+counts, `base`, `added`) for `tester.py`.
 
 **Versioned output** (all under `train/multi-models/`):
 
@@ -156,26 +162,28 @@ all labeled regions in one pass. Classes are `<region>_<value>` strings such as
 - `model_vN_run/` – Ultralytics run (`results.csv`, `weights/best.pt`, plots).
 - `latest.json` – `{"latest": "model_vN"}` for the newest version.
 - `config.json` – compatibility pointer to the latest version's metadata, read
-  by `evaluate.py`. `multi.pt` / `best.pt` are aliases of the latest weights so
-  `select_models.py` and `python evaluate.py multi` keep working.
+  by `tester.py`. `multi.pt` / `best.pt` are aliases of the latest weights so
+  `select_models.py` and `python tester.py --all` keep working.
 - `dataset/data.yaml` and `dataset/dataset_report.json` – classes, image counts
   and train instances from the shared 70/15/15 hash split.
 
 **Before training**, a tkinter popup shows the current dataset summary (class
 count, train/val/test image counts, new and relabeled images versus the latest
 fingerprint), the old model version and an **overfit / no-overfit verdict for
-that old model on the current dataset** computed by `evaluate.py` (shown as
+that old model on the current dataset** computed by `tester.py` (shown as
 `n/a` if evaluation fails). The popup lets you change `epochs`, `batch`,
 `imgsz`, `device`, `patience`, `seed` and the starting weights (any old
 `model_vN` or **fresh base**), then press **Train** or **Cancel**. After
 training, a second popup shows mAP50, mAP50-95, precision, recall, F1,
 consistency, verdict and the dataset fingerprint; **OK** closes it.
 
-Headless / scripted runs: add `--cli` (alias `--yes`) to skip both popups; the
-same fields are available as CLI flags (`--epochs`, `--batch`, `--imgsz`,
-`--device`, `--patience`, `--seed`, `--version`, `--fresh`/`--scratch`,
-`--init PATH`, `--square`, `--split`, `--data`, `--out`, `--val`, `--test`,
-`--model`). With no versions yet, the fresh base (`yolo11n.pt` by default)
+Headless / scripted runs: add `--cli` (alias `--yes`) to skip both popups; use
+`--categories neck_crew,neck_v` to choose classes (default in CLI mode: all
+classes with >= 70 labelled images). The same fields are available as CLI flags
+(`--epochs`, `--batch`, `--imgsz`, `--device`, `--patience`, `--seed`,
+`--version`, `--fresh`/`--scratch`, `--init PATH`, `--square`, `--split`,
+`--data`, `--out`, `--val`, `--test`, `--model`). With no versions yet, the
+fresh base (`yolo11n.pt` by default)
 produces `model_v0.pt`; otherwise the latest version is selected by default and
 the new run becomes `model_vN+1`. The 4:3 portrait letterbox (`rect=True`) is
 the default; `--square` disables it. Horizontal flip is disabled automatically
@@ -195,11 +203,11 @@ colour dataset untouched. Then `python train.py --greyscale` trains on both the
 colour images and the twins, merged into `multi-models/dataset_mixed/`. Without
 that flag, training is unchanged; `model_vN.meta.json` records `greyscale: true/false`.
 
-Standalone diagnosis still works: `python evaluate.py` opens a multi-select
-model picker; `python evaluate.py multi`, `--models ...` and `--all` cover the
-scripted paths. It reads `config.json`, the `multi.pt` alias and `dataset/` for
-legacy/versioned models; the trainer calls the same `evaluate.py` functions
-itself. The held-out split is **test** unless `--split val` is given.
+Standalone diagnosis still works: `python tester.py` opens a multi-select
+model picker; model names, `--all` and `--cli` cover the scripted paths. It reads
+`config.json`, the `multi.pt` alias and `dataset/` for legacy/versioned models;
+the trainer calls the same `tester.py` helper itself. The held-out split is the
+last split in `--splits` (**test** by default).
 
 ### Dataset split policy
 
@@ -212,32 +220,32 @@ added. To override the defaults, pass `--val` / `--test` to `train.py` (or
 `val + test` must stay below 100. The effective percentages are recorded in each
 `dataset_report.json` under `split_percent`.
 
-### What `evaluate.py` reports
+### What `tester.py` reports
 
-- **Accuracy** for classifiers, or **mAP50 / mAP50-95** for detectors.
-- **Precision, recall, F1** overall and per class, with confusion matrix and
-  95% Wilson confidence interval where applicable.
-- **Consistency**: for detection models, the agreement between a matched
-  prediction and the original JSON sidecar attribute value (with `tasks.yaml`
-  aliases such as `off_shoulder → not_crew`). For classifiers, held-out accuracy.
+- **Overall accuracy-like score**: mAP50 / mAP50-95 for detectors (accuracy for
+  classifiers), plus precision, recall, F1 for every class.
+- **Consistency**: agreement between a matched detection and the original JSON
+  sidecar region/attribute value (region rules from `schema.yaml`).
 - **Verdict** (`GOOD FIT` / `OVERFITTING` / `UNDERFITTING`) with reasons and
-  suggestions, train↔val gap, small-sample warnings and curves.
-- Evaluation plots the training metrics from `results.csv` to `results.jpg`
-  alongside the CSV, while keeping the detailed evaluation curves in the
-  `evaluation/` folder.
+  suggestions, train↔new-photo gap and small-sample warnings.
+- **Per-head BOX vs LABEL diagnosis**: `found%` (was the spot found), `mean IoU`,
+  `label%` (right name when found), `e2e%` (both), and the train-to-test drop.
+  Each weak head is marked **BOX**, **LABEL** or **NOT ENOUGH DATA**.
+- **Label-only score**: bag-of-labels matching that ignores box positions, with
+  a per-image weight/confidence table grouped by annotation head.
+- **Value mix-ups** (true → predicted) and a grouped "what the model saw" view
+  where pattern values appear only once.
 
-**Clean report layout:** every report starts with the formula section. The
-selected-model `report.md` then opens with a compact summary table —
-**Model | Split | mAP50 / accuracy | F1 | Consistency | Verdict** — followed by
-one section per model with a per-class table (precision, recall, F1 and, for
-detectors, mAP50 / mAP50-95), reasons, suggestions and data warnings. The console
-prints the same one-line-per-model summary when evaluation finishes. The
-held-out split defaults to **test** (`--split val` overrides it; empty test
-folders fall back to val and are recorded in the JSON).
+**Clean report layout:** `report.md` starts with a plain summary (verdict,
+overall %, best/worst heads, what to do next & why), then a model summary table
+(**Model | Split | mAP50 / accuracy | F1 | Consistency | Verdict**), the per-head
+BOX vs LABEL table, heads needing more photos, value mix-ups, the label-only
+per-image table, a score-compare chart reference, technical formulas and plain
+examples. The final popup repeats only the plain parts. The held-out split is
+the last one in `--splits` (**test** by default).
 
-Outputs: `train/runs/evaluation_selected/report.json` and `report.md`, plus a
-per-model `report_selected.json` inside each `train/runs/<model>/evaluation/`.
-Both reports begin with a formula section documenting every metric used.
+Outputs: `train/runs/tester/report.md`, `report.json` and `score_compare.png`
+(or the directory given by `--out`).
 
 ### Photo prediction GUI (`predict_image.py`)
 
@@ -267,14 +275,15 @@ flowchart TD
     B --> C["3. Hash split 70% train / 15% val / 15% test (--val 15 --test 15)"]
     C --> D["4. Write train/multi-models/dataset/: images/{train,val,test}/*.jpg, labels/{train,val,test}/*.txt, data.yaml, dataset_report.json"]
     D --> E["5. Fingerprint (relative image path, sha256 of YOLO .txt label) + new/relabeled images vs the latest version"]
-    E --> F["6. Pre-training popup: dataset summary, old version, OLD model overfit verdict from evaluate.py; adjust epochs/batch/imgsz/device/patience/seed/starting weights"]
-    F --> G["7. YOLO train from selected old model or fresh yolo11n.pt: data=train/multi-models/dataset/data.yaml, project=train/multi-models, name=model_vN_run, imgsz 640, rect True (4:3 letterbox ~640x853), fliplr 0.0 if any L/R sleeve class"]
+    E --> F["6. Pre-training popup: dataset summary, old version, OLD model overfit verdict from tester.py; adjust epochs/batch/imgsz/device/patience/seed/starting weights"]
+    F --> F2["6b. Category checkbox popup: counts per head, >=70 default, OK/Cancel required; write model_vN.categories.json and filter dataset_selected/ with remapped ids"]
+    F2 --> G["7. YOLO train from selected old model or fresh yolo11n.pt: data=train/multi-models/dataset_selected/data.yaml, project=train/multi-models, name=model_vN_run, imgsz 640, rect True (4:3 letterbox ~640x853), fliplr 0.0 if any L/R sleeve class"]
     G --> H["8. best.pt -> train/multi-models/model_vN.pt; write model_vN.meta.json, latest.json, config.json; update multi.pt alias"]
-    H --> I["9. evaluate.py on the NEW model -> metrics popup (mAP50, mAP50-95, precision, recall, F1, consistency, verdict, fingerprint); evaluation dict saved in model_vN.meta.json"]
+    H --> I["9. tester.py on the NEW model -> metrics popup (mAP50, mAP50-95, precision, recall, F1, consistency, verdict, fingerprint); evaluation dict saved in model_vN.meta.json"]
 ```
 
-**Where next:** diagnose again any time with `python evaluate.py multi` (or
-`python evaluate.py --all`) from `train/` — `config.json` points at the latest
+**Where next:** diagnose again any time with `python tester.py model_v1` (or
+`python tester.py --all`) from `train/` — `config.json` points at the latest
 version's metadata. The `train_batchX.jpg` files in `train/multi-models/model_vN_run/`
 are debugging mosaics only; the real data stays in `train/multi-models/dataset/`.
 To continue training, simply run `python train.py` again: it picks the latest
@@ -348,7 +357,7 @@ Palette inspired by the widely-used [W3Schools color groups](https://www.w3schoo
 
 ---
 
-## Evaluation formulas (evaluate.py)
+## Evaluation formulas (tester.py)
 
 ### Detection (mAP)
 
@@ -380,7 +389,7 @@ Interval $= [c-h,\ c+h]$
 | val loss bottoms early then rises while train loss keeps falling | OVERFITTING |
 | otherwise | GOOD FIT |
 
-These are heuristics, not statistical tests; always look at the sample sizes printed by `evaluate.py`.
+These are heuristics, not statistical tests; always look at the sample sizes printed by `tester.py`.
 
 ---
 
@@ -389,7 +398,7 @@ These are heuristics, not statistical tests; always look at the sample sizes pri
 1. Label only the **neck** region on ~200 images.
 2. `cd train && python train.py` — creates `model_v0.pt` (fresh base) with a
    dataset summary and an `n/a` old-model report in the pre-training popup.
-3. `python evaluate.py multi` for a standalone diagnosis at any time.
+3. `python tester.py --all` for a standalone diagnosis at any time.
 4. If the model is healthy, expand labeling to length, sleeves, etc. and run
    `python train.py` again — the popup now shows the old version's overfit
    verdict and the new/relabeled image counts; the result is `model_v1.pt`.

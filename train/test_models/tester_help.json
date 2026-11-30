@@ -1,0 +1,71 @@
+{
+  "title": "What the tester does (in plain words)",
+  "intro": [
+    "The tester checks each chosen model in three ways at the same time.",
+    "1. Did it find the right spot on the photo? We call this Found% — it is about the BOX.",
+    "2. When it found the spot, did it name the right value (crew / v / polo, plain / striped, ...)? We call this Label% — it is about the LABEL.",
+    "3. Does it do as well on new photos as on practice photos? A big drop means it memorized the practice photos.",
+    "It also scores label names on their own (box positions ignored) and puts everything in one report. Example: python tester.py model_v1 model_v2 --cli"
+  ],
+  "examples": [
+    {
+      "title": "Good box, weak label",
+      "head": "Neck",
+      "found": 90,
+      "label": 55,
+      "meaning": "Neck: it finds 90% of the neck boxes but only 55% have the right name -> add more/better labels for Neck, not more epochs."
+    },
+    {
+      "title": "Weak box, good label",
+      "head": "Neck",
+      "found": 45,
+      "label": 95,
+      "meaning": "Found% low and Label% ok -> the BOX is the problem. The names are fine; the spot or the boxes need work."
+    },
+    {
+      "title": "Both weak",
+      "head": "Pattern",
+      "found": 40,
+      "label": 45,
+      "meaning": "Found% low and Label% low -> NOT ENOUGH DATA (or unclear rules). Add more varied photos and re-read the labeling rules."
+    },
+    {
+      "title": "Healthy head",
+      "head": "Button",
+      "found": 92,
+      "label": 90,
+      "meaning": "Found% and Label% are both high -> this head is fine. Keep adding varied photos to make it safer."
+    }
+  ],
+  "reading_guide": [
+    {
+      "when": "Found% is low and Label% is ok",
+      "means": "the BOX is the problem",
+      "change": "Check that boxes are drawn the same way every time and add clearer photos."
+    },
+    {
+      "when": "Found% is ok and Label% is low",
+      "means": "the LABEL is the problem",
+      "change": "Add more / better labeled examples for that head. More epochs will not fix confusing names."
+    },
+    {
+      "when": "Found% and Label% are both low",
+      "means": "NOT ENOUGH DATA (or inconsistent rules)",
+      "change": "Collect more photos from different angles and lighting, and label them the same way."
+    },
+    {
+      "when": "The label-only score is low but the boxes look fine",
+      "means": "the LABEL is the problem",
+      "change": "Recheck the names and the labeling rules; extra training rounds will not help."
+    },
+    {
+      "when": "Practice score is much higher than new-photo score",
+      "means": "the model memorized the practice photos",
+      "change": "Use more varied photos or train for fewer rounds."
+    }
+  ],
+  "closing": [
+    "Nothing here reads or shows the photos themselves: only filenames, class names, confidences and scores appear in the popups and logs.",
+    "All the technical detail (formulas, mix-ups, per-photo scores) is in report.md — the popup stays short on purpose."
+  ]
+}

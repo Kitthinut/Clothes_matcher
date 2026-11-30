@@ -16,7 +16,7 @@ recorded in ``dataset_report.json`` under "split_percent".
 ``train.py`` imports ``build_multi_dataset()`` from this module: this is the
 single source of truth for the dataset. The CLI adds a Tk "Dataset overview"
 popup that reports balance and, when a versioned (or legacy multi.pt) model is
-present, an OVERFIT / UNDERFIT / GOOD FIT verdict from evaluate.py. Neither OK
+present, an OVERFIT / UNDERFIT / GOOD FIT verdict from tester.py. Neither OK
 nor Cancel deletes the generated dataset — Cancel only closes the window.
 
 Expected input: any folder tree under --data containing <name>.json +
@@ -53,7 +53,7 @@ def validate_split(val_pct: int, test_pct: int) -> int:
     """Validate a split request and return the implied training percentage.
 
     Train always receives 100 - val - test, so val + test must stay below 100.
-    Kept here so this builder, train.py and evaluate.py agree on what is valid.
+    Kept here so this builder, train.py and tester.py agree on what is valid.
     """
     if not isinstance(val_pct, int) or not isinstance(test_pct, int):
         raise ValueError("split percentages must be integers")
@@ -170,7 +170,7 @@ def read_json(path: Path) -> dict:
 
 
 def write_config_pointer(out: Path, names: list[str], regions: list[str]) -> None:
-    """Leave a config.json for evaluate.py when there is no trained version yet.
+    """Leave a config.json for tester.py when there is no trained version yet.
 
     train.py replaces this with full version metadata after training, so an
     existing config.json is never overwritten here.
@@ -293,7 +293,7 @@ def build_multi_dataset(data_dir: Path, out: Path, schema: dict,
         "regions": sorted(regions_set),
         "split_percent": {"train": train_pct, "val": val_pct, "test": test_pct},
         "images": {split: n_images[split] for split in SPLITS},
-        # Flat train counts kept for backwards compatibility with evaluate.py.
+        # Flat train counts kept for backwards compatibility with tester.py.
         "instances": {name: n_inst["train"][name] for name in names},
         "instances_by_split": {
             split: {name: n_inst[split][name] for name in names} for split in SPLITS
@@ -324,6 +324,248 @@ def build_multi_dataset(data_dir: Path, out: Path, schema: dict,
 
 
 # ---------------------------------------------------------------------------
+# Category selection helpers (pure: no GUI, no YOLO)
+# ---------------------------------------------------------------------------
+
+# Head names shown in the training popup.  Keys are the canonical heads used in
+# <version>.categories.json; top/bottom variants are kept distinct because they
+# are different YOLO classes even when the attribute value is the same.
+HEAD_LABELS = {
+    "neck": "Neck",
+    "pattern": "Pattern (top)",
+    "bottom_pattern": "Pattern (bottom)",
+    "button": "Button",
+    "length": "Length (top)",
+    "bottom_length": "Length (bottom)",
+    "bottom_fit": "Bottom fit",
+    "sleeve_left": "Sleeve (left)",
+    "sleeve_right": "Sleeve (right)",
+}
+
+# Longest first so sleeve_left / sleeve_right win over a bare "sleeve" match.
+_REGIONS = ("sleeve_left", "sleeve_right", "pattern", "button", "length", "neck", "fit")
+
+
+def head_label(head: str) -> str:
+    """Friendly popup label for a canonical head key."""
+    return HEAD_LABELS.get(head, str(head).replace("_", " ").title())
+
+
+def class_head_value(name: str) -> tuple[str, str]:
+    """Split a class name into ``(head, value)``.
+
+    Examples: ``neck_crew`` -> (``neck``, ``crew``),
+    ``bottom_fit_skinny`` -> (``bottom_fit``, ``skinny``),
+    ``sleeve_left_long`` -> (``sleeve_left``, ``long``).
+    """
+    text = str(name or "").strip()
+    prefix = ""
+    rest = text
+    if rest.startswith("bottom_"):
+        prefix, rest = "bottom_", rest[len("bottom_"):]
+    for region in _REGIONS:
+        if rest == region:
+            return prefix + region, ""
+        if rest.startswith(region + "_"):
+            return prefix + region, rest[len(region) + 1:]
+    parts = text.split("_")
+    return (parts[0] if parts else text), ("_".join(parts[1:]) if len(parts) > 1 else "")
+
+
+def _dataset_names(source_ds: Path) -> dict[int, str]:
+    """Class id -> name from a built dataset (data.yaml, then report fallback)."""
+    mapping: dict[int, str] = {}
+    yaml_path = Path(source_ds) / "data.yaml"
+    try:
+        data = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+        raw = data.get("names") if isinstance(data, dict) else None
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                try:
+                    mapping[int(key)] = str(value)
+                except (TypeError, ValueError):
+                    continue
+        elif isinstance(raw, (list, tuple)):
+            mapping = {int(i): str(value) for i, value in enumerate(raw)}
+    except (OSError, ValueError, yaml.YAMLError):
+        pass
+    if not mapping:
+        report = read_json(Path(source_ds) / "dataset_report.json")
+        for i, name in enumerate(report.get("names") or []):
+            mapping[i] = str(name)
+    return mapping
+
+
+def dataset_class_counts(source_ds: Path) -> dict[str, int]:
+    """Labelled IMAGE count per class, across all splits of a built dataset.
+
+    An image with two boxes of the same class counts once for that class.
+    """
+    names = _dataset_names(source_ds)
+    counts: Counter = Counter()
+    for split in SPLITS:
+        label_dir = Path(source_ds) / "labels" / split
+        if not label_dir.is_dir():
+            continue
+        for txt in sorted(label_dir.glob("*.txt")):
+            try:
+                lines = txt.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                continue
+            seen: set[str] = set()
+            for line in lines:
+                parts = line.split()
+                if not parts:
+                    continue
+                try:
+                    idx = int(parts[0])
+                except ValueError:
+                    continue
+                name = names.get(idx)
+                if name:
+                    seen.add(name)
+            for name in seen:
+                counts[name] += 1
+    return dict(counts)
+
+
+def group_categories(names, counts) -> dict[str, dict]:
+    """Group classes by head for the checkbox popup.
+
+    Returns ``{head: {"label": display, "items": [{"class", "value", "count"}]}}``
+    with heads and items in stable alphabetical order.
+    """
+    groups: dict[str, dict] = {}
+    for raw in names:
+        name = str(raw)
+        head, value = class_head_value(name)
+        group = groups.setdefault(head, {"label": head_label(head), "items": []})
+        group["items"].append({
+            "class": name,
+            "value": value or name,
+            "count": int((counts or {}).get(name, 0)),
+        })
+    for group in groups.values():
+        group["items"].sort(key=lambda item: item["class"])
+    return dict(sorted(groups.items(), key=lambda pair: pair[0]))
+
+
+def build_selected_dataset(source_dataset: Path, out: Path, classes: list[str]) -> dict:
+    """Copy/filter a built YOLO dataset down to ``classes``.
+
+    Only rows whose class name is in ``classes`` are kept; class ids are remapped
+    to ``0..N-1`` in the order given by ``classes``.  Images with no remaining
+    boxes are skipped.  A fresh ``data.yaml`` (names = ``classes``) and a small
+    ``dataset_report.json`` are written to ``out``.  Pure: no GUI, no YOLO.
+    Returns a dict of image/instance counts and the data.yaml path.
+    """
+    source = Path(source_dataset)
+    dest = Path(out)
+    selected = [str(name) for name in classes]
+    if not selected:
+        raise ValueError("classes must not be empty")
+    if len(set(selected)) != len(selected):
+        raise ValueError("classes contains duplicates")
+
+    source_names = _dataset_names(source)
+    if not source_names:
+        raise ValueError(f"No class names found in {source / 'data.yaml'}")
+    id_to_name = source_names
+    name_to_id = {name: idx for idx, name in id_to_name.items()}
+    missing = [name for name in selected if name not in name_to_id]
+    old_to_new = {name_to_id[name]: new for new, name in enumerate(selected)
+                  if name in name_to_id}
+
+    if dest.exists():
+        shutil.rmtree(dest)
+    for split in SPLITS:
+        (dest / "images" / split).mkdir(parents=True, exist_ok=True)
+        (dest / "labels" / split).mkdir(parents=True, exist_ok=True)
+
+    images: dict[str, int] = {split: 0 for split in SPLITS}
+    instances: dict[str, Counter] = {split: Counter() for split in SPLITS}
+    skipped = 0
+    for split in SPLITS:
+        image_dir = source / "images" / split
+        label_dir = source / "labels" / split
+        if not image_dir.is_dir():
+            continue
+        for image in sorted(image_dir.iterdir()):
+            if not image.is_file():
+                continue
+            label = label_dir / f"{image.stem}.txt"
+            if not label.is_file():
+                skipped += 1
+                continue
+            try:
+                lines = label.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                skipped += 1
+                continue
+            kept: list[str] = []
+            for line in lines:
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                try:
+                    old_id = int(parts[0])
+                except ValueError:
+                    continue
+                if old_id not in old_to_new:
+                    continue
+                new_id = old_to_new[old_id]
+                parts[0] = str(new_id)
+                kept.append(" ".join(parts))
+                instances[split][selected[new_id]] += 1
+            if not kept:
+                skipped += 1
+                continue
+            shutil.copy2(image, dest / "images" / split / image.name)
+            (dest / "labels" / split / f"{image.stem}.txt").write_text(
+                "\n".join(kept) + "\n", encoding="utf-8"
+            )
+            images[split] += 1
+
+    yaml_path = dest / "data.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump({
+            "path": str(dest.resolve()),
+            "train": "images/train",
+            "val": "images/val",
+            "test": "images/test",
+            "names": dict(enumerate(selected)),
+        }, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    report = {
+        "names": selected,
+        "source": str(source.resolve()),
+        "images": dict(images),
+        "instances": {name: sum(instances[split][name] for split in SPLITS)
+                      for name in selected},
+        "skipped_images": skipped,
+        "missing_classes": missing,
+    }
+    (dest / "dataset_report.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    print(f"Selected dataset -> {dest}")
+    print(f"  classes: {len(selected)}   images: "
+          + ", ".join(f"{split}={images[split]}" for split in SPLITS)
+          + f"   skipped: {skipped}")
+    return {
+        "classes": list(selected),
+        "images": dict(images),
+        "images_total": sum(images.values()),
+        "instances": {split: dict(instances[split]) for split in SPLITS},
+        "boxes_total": sum(sum(counter.values()) for counter in instances.values()),
+        "skipped_images": skipped,
+        "missing_classes": missing,
+        "data_yaml": str(yaml_path),
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI overview popup (data balance + optional latest-model verdict)
 # ---------------------------------------------------------------------------
 
@@ -341,7 +583,7 @@ def find_latest_weights(out: Path) -> Path | None:
 
 
 def fit_label(verdict) -> str:
-    """Map evaluate.py's verdict wording to OVERFIT / UNDERFIT / GOOD FIT."""
+    """Map tester.py's verdict wording to OVERFIT / UNDERFIT / GOOD FIT."""
     raw = str(verdict or "")
     upper = raw.upper()
     if "OVERFIT" in upper:
@@ -357,7 +599,7 @@ def fit_label(verdict) -> str:
 
 def evaluation_summary(out: Path, data_dir: Path, weights: Path,
                        names: list[str], regions: list[str]) -> dict:
-    """Evaluate one checkpoint with evaluate.py (via train.py's bridge)."""
+    """Evaluate one checkpoint with tester.py (via train.py's bridge)."""
     meta = read_json(out / f"{weights.stem}.meta.json") \
         if VERSION_RE.match(weights.name) else read_json(out / "config.json")
     meta = dict(meta)

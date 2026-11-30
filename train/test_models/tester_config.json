@@ -1,0 +1,5 @@
+{
+  "min_head_accuracy": 0.70,
+  "gap_threshold": 0.15,
+  "_comment": "min_head_accuracy: a head below this share is flagged (0.70 = 70%). gap_threshold: practice(train) minus new-photo(test) drop above this is a warning."
+}

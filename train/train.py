@@ -7,6 +7,7 @@
     python train.py --fresh               # ignore old versions, start from yolo11n.pt
     python train.py --version model_v0    # continue from a specific version
     python train.py --greyscale           # mix in grey twins from dataset_grey
+    python train.py --cli --categories neck_crew,neck_v   # headless selection
 
 Every successful run writes a new version under ``train/multi-models/``:
 
@@ -19,9 +20,18 @@ Every successful run writes a new version under ``train/multi-models/``:
                                (read by evaluate.py)
     multi.pt, best.pt          aliases of the latest version's weights
 
-The dataset is always rebuilt from ``data/**/*.json`` sidecars with the shared
-70/15/15 hash split and lives at ``train/multi-models/dataset/``. Training always
-uses the current FULL dataset; there is no separate "individual" training path.
+The FULL dataset is always rebuilt from ``data/**/*.json`` sidecars with the shared
+70/15/15 hash split and lives at ``train/multi-models/dataset/``. Before training,
+the user picks which categories (heads/values) to actually train: a Tk checkbox
+popup shows the labelled-image count for every category and defaults to checked
+when it has at least 70 images, but OK / Cancel is always required. Unticked
+categories are dropped, and a filtered dataset with remapped class ids is written
+to ``train/multi-models/dataset_selected/`` for training. When continuing from an
+old version with a ``<version>.categories.json``, those old classes stay checked
+and disabled; newly ticked ones are appended (incremental "added" classes).
+
+Each successful run also writes ``model_vN.categories.json`` (model, classes,
+trained_heads with counts, base, added) next to the weights for tester.py.
 The only real training entry point is this file.
 """
 
@@ -38,7 +48,8 @@ from pathlib import Path
 
 from build_dataset import (
     SCHEMA_PATH, TEST_PCT, TRAIN_PCT, VAL_PCT,
-    build_multi_dataset, validate_split,
+    build_multi_dataset, build_selected_dataset, class_head_value,
+    dataset_class_counts, group_categories, validate_split,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -48,6 +59,8 @@ FRESH = "fresh base"
 VERSION_RE = re.compile(r"^model_v(\d+)\.pt$")
 GREY_DATASET_NAME = "dataset_grey"
 MIXED_DATASET_NAME = "dataset_mixed"
+SELECTED_DATASET_NAME = "dataset_selected"
+DEFAULT_MIN_IMAGES = 70
 
 
 # Dataset building lives exclusively in build_dataset.py (imported above).
@@ -211,6 +224,97 @@ def sync_aliases(out: Path, weights: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Category selection (pure helpers shared by popup, CLI and tests)
+# ---------------------------------------------------------------------------
+
+def read_categories_config(out: Path, version: str | None) -> dict:
+    """Old model's categories.json, if any (empty dict for a fresh start)."""
+    if not version or version == FRESH:
+        return {}
+    return read_json(out / f"{version}.categories.json")
+
+
+def category_defaults(groups: dict, min_images: int = DEFAULT_MIN_IMAGES) -> set[str]:
+    """Classes checked by default: at least ``min_images`` labelled images."""
+    return {
+        item["class"]
+        for group in groups.values() for item in group["items"]
+        if int(item["count"]) >= min_images
+    }
+
+
+def merge_categories(old_classes, newly_selected, available) -> tuple[list[str], list[str]]:
+    """Old classes keep their ids; newly added ones are appended in canonical order.
+
+    Returns ``(active_classes, added_classes)``.  ``added`` is exactly the new
+    selection minus the old model's classes, as required by the config contract.
+    """
+    old = [str(name) for name in (old_classes or [])]
+    canonical = [str(name) for name in available]
+    keep = set(canonical)
+    old = [name for name in old if name in keep]
+    additions = {str(name) for name in (newly_selected or [])} - set(old)
+    added = [name for name in canonical if name in additions]
+    return old + added, added
+
+
+def selection_summary(groups: dict, chosen, old_classes=(),
+                      min_images: int = DEFAULT_MIN_IMAGES) -> str:
+    """Plain-text list of counts / checkboxes / total images for the selection."""
+    selected = set(chosen)
+    old = {str(name) for name in (old_classes or [])}
+    lines = [
+        "Categories to train (labelled images in the full dataset)",
+        f"  Default = checked when >= {min_images} images; you must confirm with OK.",
+        "  You can untick any category; unticked categories are NOT trained.",
+    ]
+    total = 0
+    for head, group in groups.items():
+        lines.append(f"  {group['label']} [{head}]:")
+        for item in group["items"]:
+            count = int(item["count"])
+            if item["class"] in selected:
+                total += count
+            mark = "x" if item["class"] in selected else " "
+            note = " (already trained - kept)" if item["class"] in old else (
+                " (default)" if count >= min_images else "")
+            lines.append(f"    [{mark}] {item['value']:<18} {count:>5} images{note}")
+    lines.append(f"  Selected {len(selected)} categories / {total} labelled images "
+                 "will be used in total.")
+    return "\n".join(lines)
+
+
+def categories_payload(model: str, classes, counts, base: str, added) -> dict:
+    """Build the exact ``<version>.categories.json`` shape read by tester.py."""
+    trained_heads: dict[str, dict] = {}
+    for name in classes:
+        head, value = class_head_value(name)
+        info = trained_heads.setdefault(head, {"values": [], "counts": {}})
+        if value and value not in info["values"]:
+            info["values"].append(value)
+        info["counts"][value] = int((counts or {}).get(name, 0))
+    return {
+        "model": str(model),
+        "classes": [str(name) for name in classes],
+        "trained_heads": trained_heads,
+        "base": str(base),
+        "added": [str(name) for name in (added or [])],
+    }
+
+
+def parse_categories_arg(text: str, available) -> list[str]:
+    """Parse ``--categories neck_crew,neck_v`` (CLI mode, no popup)."""
+    parts = [part.strip() for part in str(text).split(",") if part.strip()]
+    unknown = [part for part in parts if part not in available]
+    if unknown:
+        sys.exit("Unknown --categories: " + ", ".join(unknown)
+                 + "\nAvailable: " + ", ".join(available))
+    if not parts:
+        sys.exit("--categories needs at least one category name.")
+    return parts
+
+
+# ---------------------------------------------------------------------------
 # Greyscale augmentation: merge colour dataset + grey twins for training
 # ---------------------------------------------------------------------------
 
@@ -286,113 +390,43 @@ def merge_grey_dataset(source_ds: Path, grey_ds: Path, out: Path) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Evaluation: reuse evaluate.py's functions without editing them
+# Evaluation: tester.py is the single evaluation entry point
 # ---------------------------------------------------------------------------
-
-def _number(value, default=0.0) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def compact_evaluation(full: dict) -> dict:
-    """Small, readable slice of evaluate.py's report for the popups and meta."""
-    held = full.get("heldout") or {}
-    consistency = full.get("consistency") or {}
-    p = _number(held.get("precision"))
-    r = _number(held.get("recall"))
-    f1 = 2 * p * r / (p + r) if (p + r) > 0 else 0.0
-    verdict = str(full.get("verdict") or "n/a")
-    simple = ("OVERFITTING" if "OVERFIT" in verdict.upper() else
-              "UNDERFITTING" if "UNDERFIT" in verdict.upper() else
-              "NO OVERFITTING" if verdict else "n/a")
-    return {
-        "map50": round(_number(held.get("map50")), 4),
-        "map50_95": round(_number(held.get("map50_95")), 4),
-        "precision": round(p, 4),
-        "recall": round(r, 4),
-        "f1": round(f1, 4),
-        "consistency": round(_number(consistency.get("agreement")), 4),
-        "verdict": verdict,
-        "overfit_verdict": simple,
-        "gap_train_minus_val": full.get("gap_train_minus_val"),
-        "split": full.get("split_used"),
-        "train": full.get("train"),
-        "val": full.get("val"),
-        "reasons": list(full.get("reasons") or [])[:5],
-        "source": "evaluate.evaluate_selected_one",
-    }
-
 
 def evaluate_weights(weights: Path, out: Path, *, tag: str | None = None,
                      data_dir: Path | None = None, meta: dict | None = None,
                      device: str | None = None, split: str = "test") -> dict:
-    """Call evaluate.py on one of our versioned weights; return a compact report.
+    """Evaluate one of our versioned weights with tester.py; return a compact report.
 
-    evaluate.py hard-codes its multi paths and recognises ``multi.pt`` by name.
-    We redirect those module constants in-process only (no file edits) so it
-    evaluates ``model_vN.pt`` against the dataset we just built.
+    ``evaluate_for_training`` uses the dataset we just built and the metadata we
+    pass here. No module constants are patched and no popup is opened, so the
+    pre-training and post-training popups keep their existing content.
     """
     try:
-        import evaluate
-    except Exception as exc:
-        raise RuntimeError(f"evaluate.py could not be imported: {exc}") from exc
-
-    patched = ("MULTI", "MULTI_DATASET", "MULTI_CONFIG", "DATA",
-               "task_name", "find_results_csv", "load_multi_config")
-    saved = {name: getattr(evaluate, name) for name in patched if hasattr(evaluate, name)}
-    orig_find = getattr(evaluate, "find_results_csv", None)
-    orig_task_name = getattr(evaluate, "task_name", None)
-
-    params = (meta or {}).get("params") or {}
-    cfg = {
-        "mode": "detect",
-        "imgsz": int(params.get("imgsz", 640)),
-        "classes": (meta or {}).get("classes") or [],
-        "regions": (meta or {}).get("regions") or [],
-    }
-
-    try:
-        evaluate.MULTI = out
-        evaluate.MULTI_DATASET = out / "dataset"
-        evaluate.MULTI_CONFIG = out / "config.json"
-        if data_dir is not None:
-            evaluate.DATA = Path(data_dir)
-        # Task name decides which dataset evaluate.py uses: force the multi path.
-        evaluate.task_name = lambda _weights: "multi"
-        evaluate.load_multi_config = lambda: cfg
-
-        if orig_find is not None:
-            def find_results(run, task, _orig=orig_find):
-                if tag:
-                    csv = out / f"{tag}_run" / "results.csv"
-                    if csv.is_file():
-                        return csv
-                return _orig(run, task)
-            evaluate.find_results_csv = find_results
-
-        index = evaluate.sidecar_index()
-        full = evaluate.evaluate_selected_one(
-            Path(weights), cfg, split=split, device=device,
-            index=index, task_cfg={},
-        )
-        return compact_evaluation(full)
-    finally:
-        for name, value in saved.items():
-            setattr(evaluate, name, value)
-        # Restore the two helper names even if they were absent before.
-        if orig_find is not None:
-            evaluate.find_results_csv = orig_find
-        if orig_task_name is not None:
-            evaluate.task_name = orig_task_name
+        import train.test_models.tester as tester
+    except ImportError:
+        # When train.py is run as a script, this folder is sys.path[0] and the
+        # name "train" can resolve to this file instead of the package folder.
+        # Load the sibling tester.py directly in that case.
+        import importlib.util
+        tester_path = Path(__file__).resolve().parent / "test_models" / "tester.py"
+        try:
+            spec = importlib.util.spec_from_file_location("raja_tester", tester_path)
+            tester = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(tester)
+        except Exception as exc:
+            raise RuntimeError(f"tester.py could not be imported: {exc}") from exc
+    return tester.evaluate_for_training(
+        Path(weights), out, tag=tag, data_dir=data_dir, meta=meta,
+        device=device, split=split,
+    )
 
 
 def evaluation_note(exc: Exception) -> dict:
     return {
         "verdict": "n/a", "overfit_verdict": "n/a",
         "note": f"Evaluation unavailable: {exc}"[:300],
-        "source": "evaluate.py",
+        "source": "tester.py",
     }
 
 
@@ -632,6 +666,122 @@ def plan_popup(summary: str, versions: list[str], default_version: str,
     return result["values"]
 
 
+def category_popup(groups: dict, old_classes=(), min_images: int = DEFAULT_MIN_IMAGES) -> dict:
+    """Tk checkbox popup for the categories to train.
+
+    Returns ``{"status": "ok" | "cancelled" | None, "classes": [...]}``.
+    ``None`` status means no display was available.  Old (already trained)
+    categories are checked and disabled; new ones default to checked when they
+    have at least ``min_images`` labelled images.  OK / Cancel is mandatory.
+    """
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+        root = tk.Tk()
+    except Exception as exc:
+        print(f"Category popup unavailable ({exc}); using the {min_images}-image defaults.")
+        return {"status": None, "classes": None}
+
+    old = {str(name) for name in (old_classes or [])}
+    defaults = category_defaults(groups, min_images)
+    result: dict = {"status": None, "classes": None}
+    variables: dict[str, object] = {}
+
+    def chosen_now() -> list[str]:
+        chosen = []
+        for group in groups.values():
+            for item in group["items"]:
+                name = item["class"]
+                if variables[name].get():
+                    chosen.append(name)
+        return chosen
+
+    def update_total():
+        total = 0
+        for group in groups.values():
+            for item in group["items"]:
+                if variables[item["class"]].get():
+                    total += int(item["count"])
+        total_var.set(f"Selected {len(chosen_now())} categories / {total} labelled images")
+
+    def cancel():
+        result["status"] = "cancelled"
+        root.destroy()
+
+    def confirm():
+        result["status"] = "ok"
+        result["classes"] = chosen_now()
+        root.destroy()
+
+    root.title("raja_fashion - Choose categories to train")
+    root.geometry("720x620")
+    root.minsize(560, 440)
+    root.configure(bg="#eef1f5")
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+
+    head = ttk.Frame(root, padding=(16, 12, 16, 4))
+    head.pack(fill="x")
+    ttk.Label(head, text="Which categories should this model learn?",
+              font=("Segoe UI", 14, "bold")).pack(anchor="w")
+    ttk.Label(head, text=f"Checked by default when >= {min_images} labelled images. "
+                         "Unticked categories are NOT trained. Press OK to confirm.",
+              foreground="#667085").pack(anchor="w", pady=(2, 0))
+
+    container = ttk.Frame(root, padding=(16, 4, 16, 4))
+    container.pack(fill="both", expand=True)
+    canvas = tk.Canvas(container, highlightthickness=0, bg="white")
+    scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
+    canvas.configure(yscrollcommand=scrollbar.set)
+    scrollbar.pack(side="right", fill="y")
+    canvas.pack(side="left", fill="both", expand=True)
+    inner = ttk.Frame(canvas, padding=(6, 4))
+    canvas.create_window((0, 0), window=inner, anchor="nw")
+    inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+
+    row = 0
+    for head_key, group in groups.items():
+        ttk.Label(inner, text=group["label"],
+                  font=("Segoe UI", 11, "bold")).grid(row=row, column=0, sticky="w",
+                                                      pady=(8, 2))
+        row += 1
+        for item in group["items"]:
+            name = item["class"]
+            var = tk.BooleanVar(value=(name in old or name in defaults))
+            variables[name] = var
+            text = f"{item['value']}  -  {item['count']} labelled images"
+            if name in old:
+                text += "  (already trained - kept)"
+            cb = ttk.Checkbutton(inner, text=text, variable=var)
+            if name in old:
+                cb.config(state="disabled")
+            cb.grid(row=row, column=0, sticky="w")
+            row += 1
+            var.trace_add("write", lambda *_args: update_total())
+
+    footer = ttk.Frame(root, padding=(16, 4, 16, 12))
+    footer.pack(fill="x")
+    total_var = tk.StringVar(value="")
+    ttk.Label(footer, textvariable=total_var, font=("Segoe UI", 10, "bold")).pack(
+        side="left")
+    update_total()
+    ttk.Button(footer, text="Cancel", command=cancel).pack(side="right")
+    ttk.Button(footer, text="OK - train selected", command=confirm).pack(
+        side="right", padx=(0, 8))
+
+    root.protocol("WM_DELETE_WINDOW", cancel)
+    root.bind("<Escape>", lambda _e: cancel())
+    root.bind("<Return>", lambda _e: confirm())
+    try:
+        root.mainloop()
+    except tk.TclError:
+        return {"status": None, "classes": None}
+    return result
+
+
 def result_popup(text: str) -> None:
     """Result popup after training; OK closes it."""
     try:
@@ -702,6 +852,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="held-out split used by evaluate.py")
     ap.add_argument("--cli", "--yes", action="store_true", dest="cli",
                     help="skip both popups (headless)")
+    ap.add_argument("--categories", metavar="LIST",
+                    help="comma-separated classes to train in CLI mode, "
+                         "e.g. neck_crew,neck_v (default: all with >=70 images)")
     ap.add_argument("--skip-old-eval", action="store_true",
                     help="skip the old-model evaluation in the pre-training report")
     ap.add_argument("--skip-eval", action="store_true",
@@ -739,19 +892,23 @@ def main(argv=None) -> None:
     # Capture the old fingerprint BEFORE build_multi_dataset() wipes dataset/.
     previous_entries, previous_fp = old_state(latest, config_before)
 
+    # Always rebuild the FULL dataset first (70/15/15 hash split unchanged).
     names, regions, report = build_multi_dataset(
         data_dir, out, load_schema(), args.val, args.test
     )
     if not names:
         sys.exit("No usable labeled region boxes found. Check --data and schema.yaml.")
 
-    ds = out / "dataset"
+    source_ds = out / "dataset"
     if greyscale:
-        ds = merge_grey_dataset(ds, grey_ds, out)
-        print(f"Greyscale twins included -> {ds}")
-    entries = dataset_entries(ds)
-    fp = fingerprint_of(entries)
-    new_paths, relabeled_paths = changed_images(entries, previous_entries)
+        source_ds = merge_grey_dataset(source_ds, grey_ds, out)
+        print(f"Greyscale twins included -> {source_ds}")
+
+    source_entries = dataset_entries(source_ds)
+    source_fp = fingerprint_of(source_entries)
+    new_paths, relabeled_paths = changed_images(source_entries, previous_entries)
+    counts = dataset_class_counts(source_ds)
+    groups = group_categories(names, counts)
 
     params = {
         "epochs": args.epochs,
@@ -787,9 +944,11 @@ def main(argv=None) -> None:
     old_label = start_choice if start_choice != FRESH else (
         f"none (fresh base: {args.model})")
     summary = build_plan_summary(
-        names, regions, report, fp, previous_fp, new_paths, relabeled_paths,
+        names, regions, report, source_fp, previous_fp, new_paths, relabeled_paths,
         old_label, old_eval, start_choice, greyscale=greyscale,
     )
+    summary += ("\n\nNext: choose categories to train (70-image default rule); "
+                "unticked categories are excluded from training.")
 
     if not args.cli:
         choices = [FRESH] + [v["name"] for v in versions]
@@ -818,36 +977,98 @@ def main(argv=None) -> None:
             sys.exit(f"Old version not found: {start_weights}")
         source = start_choice
 
+    # Categories of the (possibly re-selected) base model.  Old classes keep
+    # their ids; new ones are appended so the old detect head stays meaningful.
+    old_config = {} if args.init else read_categories_config(out, start_choice)
+    old_classes = [str(name) for name in (old_config.get("classes") or [])]
+    base = start_choice if old_classes else "fresh"
+
+    if args.cli:
+        if args.categories is not None:
+            picked = parse_categories_arg(args.categories, names)
+        else:
+            picked = sorted(category_defaults(groups))
+        newly_picked = [name for name in picked if name not in old_classes]
+        active, added = merge_categories(old_classes, newly_picked, names)
+    else:
+        answer = category_popup(groups, old_classes)
+        if answer.get("status") == "cancelled":
+            sys.exit("Cancelled: no training performed.")
+        if answer.get("status") == "ok":
+            active, added = merge_categories(old_classes, answer["classes"], names)
+        else:
+            # No silent auto-train: the 70-image rule is only a default.
+            sys.exit("No interactive display for category selection. "
+                     "Re-run with --cli --categories neck_crew,neck_v "
+                     "(or --cli to use the >=70-image defaults).")
+
+    # A fresh model starts from zero classes, so nothing was "added" to an
+    # existing model; `added` only describes incremental versions.
+    if base == "fresh":
+        added = []
+
+    print("\n" + selection_summary(groups, active, old_classes))
+    if not active:
+        sys.exit("No categories selected: nothing to train.")
+
+    # Build a dataset containing ONLY the selected classes, with ids remapped
+    # 0..N-1 in `active` order; train on that data.yaml.
+    selected_ds = out / SELECTED_DATASET_NAME
+    selected_info = build_selected_dataset(source_ds, selected_ds, active)
+    ds = selected_ds
+    print(f"Training images to use: {selected_info['images_total']} "
+          f"({selected_info['boxes_total']} labelled boxes)")
+    entries = dataset_entries(ds)
+    fp = fingerprint_of(entries)
+    params["fliplr"] = 0.0 if any("left" in n.lower() or "right" in n.lower()
+                                   for n in active) else 0.5
+    selected_regions = sorted({class_head_value(name)[0] for name in active})
+
     version_no = latest["version"] + 1 if latest else 0
     tag = f"model_v{version_no}"
     meta_path = out / f"{tag}.meta.json"
     weights_path = out / f"{tag}.pt"
+    cat_path = out / f"{tag}.categories.json"
 
     params["start_weights"] = str(start_weights)
     params["start_source"] = source
     params["base_model"] = args.model
+    params["categories"] = {
+        "selected": list(active), "added": list(added), "base": base,
+        "min_images": DEFAULT_MIN_IMAGES,
+    }
 
-    run_dir = train_model(start_weights, ds / "data.yaml", out, tag, names, params)
+    # Written BEFORE training so tester.py can already read the class contract.
+    cat_data = categories_payload(tag, active, counts, base, added)
+    write_json(cat_path, cat_data)
+
+    run_dir = train_model(start_weights, ds / "data.yaml", out, tag, active, params)
 
     meta = {
         "version": version_no,
         "weights": weights_path.name,
-        "classes": names,
-        "regions": regions,
+        "classes": list(active),
+        "regions": selected_regions,
         "fingerprint": fp,
         "fingerprint_entries": entries,
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "base_model": args.model,
         "greyscale": greyscale,
+        "dataset": str(ds),
+        "categories_config": cat_path.name,
+        "all_classes": names,
         "params": params,
         "evaluation": None,
     }
+    # Written again after a successful training run.
+    write_json(cat_path, cat_data)
     write_json(meta_path, meta)
     write_json(out / "latest.json", {"latest": tag})
     write_json(out / "config.json", compat_config(meta))
     sync_aliases(out, weights_path)
     print(f"\nSaved {weights_path}  (Ultralytics run: {run_dir})")
     print(f"Metadata: {meta_path}")
+    print(f"Categories: {cat_path}")
     print(f"Compatibility pointers: latest.json, config.json, multi.pt")
 
     evaluation = None

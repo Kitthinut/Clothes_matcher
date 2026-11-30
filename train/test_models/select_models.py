@@ -27,9 +27,11 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-RUNS = ROOT / "runs"
-MULTI = ROOT / "multi-models"
+TEST_MODELS = Path(__file__).resolve().parent
+TRAIN_ROOT = TEST_MODELS.parent
+ROOT = TRAIN_ROOT
+RUNS = TRAIN_ROOT / "runs"
+MULTI = TRAIN_ROOT / "multi-models"
 MULTI_WEIGHTS = MULTI / "multi.pt"
 VERSION_PATTERN = re.compile(r"^model_v(\d+)$")
 

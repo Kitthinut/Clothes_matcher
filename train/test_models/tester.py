@@ -1,0 +1,2247 @@
+#!/usr/bin/env python3
+"""Keeps every tester run: one folder per model, plus a compare folder.
+
+Put next to tester.py (train/test_models/). After a run you get, inside the
+output directory (default train/runs/tester/):
+
+    <model>_<YYYY-MM-DD_HHMMSS>/          one folder per selected model, per run
+        report.md / report.json           that model's report (links to every picture)
+        meta.json                         settings used (conf, splits, imgsz, weights name...)
+        data/    summary.csv per_head.csv per_class.csv per_image.csv confusions.csv
+        graphs/  kpi_scores.png  heads_found_named_both.png  box_vs_label_map.png
+                 split_metrics.png  train_test_drop.png  per_class_scores.png
+                 confusion_<head>.png  confidence_hist.png  iou_hist.png
+                 image_scores_hist.png  loss_curves.png  history_trend.png
+        examples/ best_*.png worst_*.png contact_sheet.png   (boxes drawn on photos)
+    compare_<YYYY-MM-DD_HHMMSS>/          only when 2+ models were tested
+        compare.md / compare.csv / compare.json
+        kpi_compare.png  heads_compare.png  gap_compare.png  compare_examples.png
+    history.csv                           one row per model per run (for trend graphs)
+
+Example photos are copies drawn from the dataset split folder with boxes on them.
+Pass images=False (CLI --no-images) to skip every photo.
+
+Graphs can be rebuilt from an existing run folder's CSV files without loading a
+model or opening a window:  python tester.py --graphs-from <run folder>
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import math
+import re
+import sys
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+C_FOUND, C_NAMED, C_BOTH = "#4c78a8", "#f58518", "#54a24b"
+C_GOOD, C_OK, C_BAD, C_GREY = "#1a7f4b", "#b7791f", "#c0392b", "#667085"
+KPI_NAMES = ["mAP50", "mAP50-95", "Precision", "Recall", "F1", "Label score", "Consistency"]
+
+
+# ---------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------
+def _slug(text) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(text)).strip("_") or "model"
+
+
+def _plt():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    return plt
+
+
+def _popup_mod():
+    try:
+        from train.test_models import tester_popup
+        return tester_popup
+    except Exception:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import tester_popup
+        return tester_popup
+
+
+def _colour(value, target) -> str:
+    return C_GOOD if value >= max(target, 0.75) else C_OK if value >= target * 0.7 else C_BAD
+
+
+def _save(fig, path: Path) -> Path:
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    _plt().close(fig)
+    return path
+
+
+def _csv(path: Path, header: list, rows: list) -> None:
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(header)
+        writer.writerows(rows)
+
+
+def _iou(a, b) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def kpi_values(entry: dict) -> list[tuple[str, float]]:
+    result = entry.get("result") or {}
+    held = result.get("heldout") or {}
+    label = ((entry.get("label_only") or {}).get("overall") or {}).get("overall_label_score", 0.0)
+    cons = (result.get("consistency") or {}).get("agreement", 0.0)
+    values = [held.get("map50"), held.get("map50_95"), held.get("precision"), held.get("recall"),
+              held.get("f1"), label, cons]
+    return [(n, float(v or 0.0)) for n, v in zip(KPI_NAMES, values)]
+
+
+def _head_rows(entry: dict) -> list[dict]:
+    diag = entry.get("diagnosis") or {}
+    last = diag.get("last_split", "test")
+    out = []
+    for head in diag.get("heads", []):
+        info = (diag.get("per_head") or {}).get(head, {})
+        row = info.get(last) if isinstance(info.get(last), dict) else {}
+        out.append({"head": head, "n": row.get("n", 0), "found": row.get("found_frac", 0.0),
+                    "named": row.get("label_frac", 0.0), "both": row.get("e2e_frac", 0.0),
+                    "drop": info.get("train_test_drop"), "problem": info.get("problem", "OK")})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# per-model graphs (each returns a Path or raises; caller records the failure)
+# ---------------------------------------------------------------------------
+def g_kpis(entry, min_acc, path):
+    plt = _plt()
+    vals = kpi_values(entry)
+    fig, ax = plt.subplots(figsize=(8, 4.2))
+    names = [n for n, _ in vals][::-1]
+    nums = [v for _, v in vals][::-1]
+    bars = ax.barh(names, [v * 100 for v in nums], color=[_colour(v, min_acc) for v in nums])
+    ax.bar_label(bars, labels=[f"{v:.0%}" for v in nums], padding=3)
+    ax.axvline(min_acc * 100, color="#222", linestyle="--", label=f"target {min_acc:.0%}")
+    ax.set_xlim(0, 105)
+    ax.set_xlabel("score (%)")
+    ax.set_title(f"{entry['model']} - scores on new photos")
+    ax.legend(loc="lower right")
+    return _save(fig, path)
+
+
+def g_heads(entry, min_acc, path):
+    plt = _plt()
+    rows = sorted(_head_rows(entry), key=lambda r: r["both"])
+    if not rows:
+        raise ValueError("no heads")
+    x = range(len(rows))
+    fig, ax = plt.subplots(figsize=(max(7, 1.3 * len(rows) + 2), 5))
+    w = 0.27
+    for i, (key, col, lab) in enumerate((("found", C_FOUND, "found the spot"),
+                                         ("named", C_NAMED, "named it right"),
+                                         ("both", C_BOTH, "both right"))):
+        ax.bar([p + (i - 1) * w for p in x], [r[key] * 100 for r in rows], w, color=col, label=lab)
+    ax.axhline(min_acc * 100, color="#d62728", linestyle="--", label=f"target {min_acc:.0%}")
+    ax.set_xticks(list(x))
+    ax.set_xticklabels([r["head"].replace("_", "\n") for r in rows], fontsize=9)
+    ax.set_ylim(0, 105)
+    ax.set_ylabel("%")
+    ax.set_title(f"{entry['model']} - every head, weakest first")
+    ax.legend(ncol=4, fontsize=8, loc="upper center")
+    ax.grid(axis="y", alpha=0.25)
+    return _save(fig, path)
+
+
+def g_box_vs_label(entry, min_acc, path):
+    plt = _plt()
+    rows = _head_rows(entry)
+    if not rows:
+        raise ValueError("no heads")
+    fig, ax = plt.subplots(figsize=(7, 6))
+    ax.axvline(min_acc * 100, color="#888", linestyle="--")
+    ax.axhline(min_acc * 100, color="#888", linestyle="--")
+    for r in rows:
+        ax.scatter(r["found"] * 100, r["named"] * 100, s=60 + 12 * r["n"],
+                   color=_colour(r["both"], min_acc), alpha=0.75, edgecolor="white")
+        ax.annotate(r["head"].replace("_", " "), (r["found"] * 100, r["named"] * 100),
+                    fontsize=8, xytext=(4, 4), textcoords="offset points")
+    ax.set_xlim(-3, 105)
+    ax.set_ylim(-3, 105)
+    ax.set_xlabel("found the spot (box) %")
+    ax.set_ylabel("named it right (label) %")
+    ax.set_title("Box vs label: bottom-right = label problem, top-left = box problem\n"
+                 "bottom-left = not enough data (bubble size = photos)", fontsize=10)
+    return _save(fig, path)
+
+
+def g_splits(entry, path):
+    plt = _plt()
+    data = entry.get("split_data") or {}
+    splits = list(data)
+    keys = [("map50", "mAP50"), ("map50_95", "mAP50-95"), ("precision", "precision"),
+            ("recall", "recall"), ("f1", "F1")]
+    fig, ax = plt.subplots(figsize=(8, 4.8))
+    w = 0.8 / max(1, len(splits))
+    for i, sp in enumerate(splits):
+        det = data[sp].get("detection") or {}
+        vals = [float(det.get(k, 0.0) or 0.0) * 100 for k, _ in keys]
+        bars = ax.bar([p + i * w for p in range(len(keys))], vals, w, label=sp)
+        ax.bar_label(bars, labels=[f"{v:.0f}" for v in vals], fontsize=7, padding=2)
+    ax.set_xticks([p + w * (len(splits) - 1) / 2 for p in range(len(keys))])
+    ax.set_xticklabels([n for _, n in keys])
+    ax.set_ylim(0, 108)
+    ax.set_ylabel("%")
+    ax.set_title(f"{entry['model']} - practice vs new photos")
+    ax.legend(title="split")
+    ax.grid(axis="y", alpha=0.25)
+    return _save(fig, path)
+
+
+def g_drop(entry, path):
+    plt = _plt()
+    rows = [r for r in _head_rows(entry) if r["drop"] is not None]
+    if not rows:
+        raise ValueError("no train split")
+    rows.sort(key=lambda r: r["drop"], reverse=True)
+    fig, ax = plt.subplots(figsize=(8, max(3, 0.45 * len(rows) + 1.5)))
+    vals = [r["drop"] * 100 for r in rows][::-1]
+    ax.barh([r["head"] for r in rows][::-1], vals, color=[C_BAD if v >= 15 else C_GOOD for v in vals])
+    ax.axvline(15, color="#222", linestyle="--", label="warning 15 pts")
+    ax.set_xlabel("train e2e% minus new-photo e2e% (points)")
+    ax.set_title("Drop from practice to new photos (red = memorising)")
+    ax.legend()
+    return _save(fig, path)
+
+
+def g_per_class(entry, path):
+    plt = _plt()
+    diag = entry.get("diagnosis") or {}
+    det = ((entry.get("split_data") or {}).get(diag.get("last_split", "test")) or {}).get("detection") or {}
+    rows = [r for r in det.get("per_class", []) if r.get("n")]
+    if not rows:
+        raise ValueError("no classes")
+    rows.sort(key=lambda r: r["f1"])
+    rows = rows[:25]
+    fig, ax = plt.subplots(figsize=(9, max(3.5, 0.38 * len(rows) + 1.5)))
+    y = range(len(rows))
+    ax.barh([p - 0.2 for p in y], [r["f1"] * 100 for r in rows], 0.4, color=C_NAMED, label="F1")
+    ax.barh([p + 0.2 for p in y], [r["map50"] * 100 for r in rows], 0.4, color=C_FOUND, label="mAP50")
+    ax.set_yticks(list(y))
+    ax.set_yticklabels([f"{r['class']} (n={r['n']})" for r in rows], fontsize=8)
+    ax.set_xlim(0, 100)
+    ax.set_xlabel("%")
+    ax.set_title("Weakest classes (up to 25)")
+    ax.legend()
+    return _save(fig, path)
+
+
+def _confusion_plot(items: list[dict], head: str, path: Path) -> Path:
+    """Draw one true-vs-predicted matrix. Shared by normal runs and CSV rebuild."""
+    plt = _plt()
+    tally = {}
+    for it in items:
+        tally[it["true"]] = tally.get(it["true"], 0) + it["count"]
+        tally[it["predicted"]] = tally.get(it["predicted"], 0) + it["count"]
+    labels = [n for n, _ in sorted(tally.items(), key=lambda kv: -kv[1])[:12]]
+    idx = {n: i for i, n in enumerate(labels)}
+    mat = [[0] * len(labels) for _ in labels]
+    for it in items:
+        if it["true"] in idx and it["predicted"] in idx:
+            mat[idx[it["true"]]][idx[it["predicted"]]] += it["count"]
+    fig, ax = plt.subplots(figsize=(max(5, 0.8 * len(labels) + 2), max(4, 0.7 * len(labels) + 1.5)))
+    im = ax.imshow(mat, cmap="Reds")
+    short = [l[len(head) + 1:] if l.startswith(head + "_") else l for l in labels]
+    ax.set_xticks(range(len(labels)))
+    ax.set_xticklabels(short, rotation=40, ha="right", fontsize=8)
+    ax.set_yticks(range(len(labels)))
+    ax.set_yticklabels(short, fontsize=8)
+    for i, row in enumerate(mat):
+        for j, v in enumerate(row):
+            if v:
+                ax.text(j, i, str(v), ha="center", va="center", fontsize=8)
+    ax.set_xlabel("predicted as")
+    ax.set_ylabel("true value")
+    ax.set_title(f"Mix-ups: {head}")
+    fig.colorbar(im, ax=ax, fraction=0.04)
+    return _save(fig, path)
+
+
+def g_confusions(entry, folder: Path, notes: list):
+    diag = entry.get("diagnosis") or {}
+    conf = ((entry.get("split_data") or {}).get(diag.get("last_split", "test")) or {}).get("confusions") or {}
+    made = []
+    for head, items in sorted(conf.items(), key=lambda kv: -sum(i["count"] for i in kv[1]))[:8]:
+        if not items:
+            continue
+        made.append(_confusion_plot(items, head, folder / f"confusion_{_slug(head)}.png"))
+    return made
+
+
+def g_conf_hist(viz, path):
+    plt = _plt()
+    confs = [c for r in viz["det_records"] for _n, c, _b in r["preds"]]
+    if not confs:
+        raise ValueError("no predictions")
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.hist(confs, bins=20, range=(0, 1), color=C_FOUND)
+    ax.set_xlabel("model confidence")
+    ax.set_ylabel("predictions")
+    ax.set_title("How sure the model was")
+    return _save(fig, path)
+
+
+def g_iou_hist(viz, path):
+    plt = _plt()
+    vals = []
+    for r in viz["det_records"]:
+        for name, box in r["gts"]:
+            best = max((_iou(box, b) for n, _c, b in r["preds"] if n == name), default=0.0)
+            vals.append(best)
+    if not vals:
+        raise ValueError("no boxes")
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.hist(vals, bins=20, range=(0, 1), color=C_BOTH)
+    ax.axvline(0.5, color="#d62728", linestyle="--", label="counts as found (0.5)")
+    ax.set_xlabel("best overlap (IoU) with the true box")
+    ax.set_ylabel("true boxes")
+    ax.set_title("How well boxes land (0 = missed)")
+    ax.legend()
+    return _save(fig, path)
+
+
+def g_image_scores(entry, path):
+    plt = _plt()
+    scores = [r.get("score", 0.0) for r in (entry.get("label_only") or {}).get("per_image", [])]
+    if not scores:
+        raise ValueError("no images")
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.hist(scores, bins=10, range=(0, 1), color=C_NAMED)
+    ax.set_xlabel("per-image label score")
+    ax.set_ylabel("photos")
+    ax.set_title("Photo by photo: how many were fully right?")
+    return _save(fig, path)
+
+
+def g_curves(viz, path):
+    plt = _plt()
+    cur = (viz or {}).get("curves") or {}
+    tl, vl, vm = cur.get("train_loss") or [], cur.get("val_loss") or [], cur.get("val_metric") or []
+    if not (tl or vl or vm):
+        raise ValueError("no training curves")
+    fig, axes = plt.subplots(1, 2 if vm else 1, figsize=(10 if vm else 6, 4), squeeze=False)
+    ax = axes[0][0]
+    if tl:
+        ax.plot(tl, label="train loss")
+    if vl:
+        ax.plot(vl, label="val loss")
+    ax.set_xlabel("epoch")
+    ax.set_title("Loss")
+    ax.legend()
+    if vm:
+        axes[0][1].plot(vm, color=C_BOTH)
+        axes[0][1].set_xlabel("epoch")
+        axes[0][1].set_title("New-photo score")
+    return _save(fig, path)
+
+
+def g_history(base: Path, model: str, path):
+    plt = _plt()
+    hist = base / "history.csv"
+    rows = []
+    with hist.open(newline="", encoding="utf-8") as handle:
+        rows = [r for r in csv.DictReader(handle) if r["model"] == model]
+    if len(rows) < 2:
+        raise ValueError("fewer than 2 runs")
+    fig, ax = plt.subplots(figsize=(8, 4.2))
+    for key, lab in (("map50", "mAP50"), ("f1", "F1"), ("label_score", "label score"), ("consistency", "consistency")):
+        ax.plot([r["time"] for r in rows], [float(r[key]) * 100 for r in rows], marker="o", label=lab)
+    ax.set_ylim(0, 105)
+    ax.set_ylabel("%")
+    ax.set_title(f"{model} - every tester run")
+    ax.tick_params(axis="x", rotation=30, labelsize=7)
+    ax.legend()
+    return _save(fig, path)
+
+
+# ---------------------------------------------------------------------------
+# example photos
+# ---------------------------------------------------------------------------
+def save_examples(entry, viz, folder: Path, notes: list) -> list[Path]:
+    pop = _popup_mod()
+    exs = pop.pick_examples(entry, viz, k=9)
+    saved, thumbs = [], []
+    for i, ex in enumerate(exs):
+        src = pop.find_image(viz["dataset"], viz["split"], ex["image"])
+        img = pop.render_example(src, ex["gts"], ex["preds"], max_w=900) if src else None
+        if img is None:
+            continue
+        tag = "best" if ex["title"].startswith("Best") else "worst"
+        out = folder / f"{tag}_{i + 1:02d}_{_slug(Path(ex['image']).stem)[:40]}.png"
+        img.save(out)
+        saved.append(out)
+        thumbs.append((img, f"{ex['title']} {ex['score']:.0%} - {ex['note']}"))
+    if thumbs:
+        saved.append(_contact_sheet(thumbs, folder / "contact_sheet.png"))
+    return saved
+
+
+def _contact_sheet(thumbs, path: Path, cols: int = 3, w: int = 360) -> Path:
+    from PIL import Image, ImageDraw
+    cells = []
+    for img, cap in thumbs:
+        t = img.resize((w, max(1, int(img.height * w / img.width))))
+        cells.append((t, cap))
+    rows = (len(cells) + cols - 1) // cols
+    cell_h = max(t.height for t, _ in cells) + 22
+    sheet = Image.new("RGB", (cols * (w + 8) + 8, rows * (cell_h + 8) + 8), "white")
+    draw = ImageDraw.Draw(sheet)
+    for n, (t, cap) in enumerate(cells):
+        x, y = 8 + (n % cols) * (w + 8), 8 + (n // cols) * (cell_h + 8)
+        sheet.paste(t, (x, y + 18))
+        draw.text((x, y), cap[:60], fill="#222")
+    sheet.save(path)
+    return path
+
+
+# ---------------------------------------------------------------------------
+# data files
+# ---------------------------------------------------------------------------
+def save_data(entry, folder: Path) -> list[Path]:
+    data = entry.get("split_data") or {}
+    diag = entry.get("diagnosis") or {}
+    files = []
+    p = folder / "summary.csv"
+    _csv(p, ["split", "map50", "map50_95", "precision", "recall", "f1", "tp", "fp", "fn",
+             "overall_label_score", "consistency"],
+         [[sp, *(d["detection"].get(k, 0) for k in ("map50", "map50_95", "precision", "recall", "f1", "tp", "fp", "fn")),
+           (d["label_only"].get("overall") or {}).get("overall_label_score", 0),
+           (d.get("consistency") or {}).get("agreement", 0)] for sp, d in data.items()])
+    files.append(p)
+    p = folder / "per_head.csv"
+    rows = []
+    for head in diag.get("heads", []):
+        info = (diag.get("per_head") or {}).get(head, {})
+        for sp in data:
+            r = info.get(sp)
+            if isinstance(r, dict):
+                rows.append([head, sp, r["n"], r["found"], r["right"], r["found_frac"], r["label_frac"],
+                             r["e2e_frac"], r["mean_iou"], info.get("problem", "")])
+    _csv(p, ["head", "split", "n", "found", "right", "found_frac", "label_frac", "e2e_frac",
+             "mean_iou", "problem"], rows)
+    files.append(p)
+    p = folder / "per_class.csv"
+    _csv(p, ["split", "class", "n", "precision", "recall", "f1", "map50", "map50_95"],
+         [[sp, c["class"], c["n"], c["precision"], c["recall"], c["f1"], c["map50"], c["map50_95"]]
+          for sp, d in data.items() for c in d["detection"].get("per_class", [])])
+    files.append(p)
+    p = folder / "per_image.csv"
+    _csv(p, ["split", "image", "score", "true", "matched", "missed", "extra"],
+         [[sp, r["image"], r.get("score", 0), json.dumps(r.get("true_counts")),
+           json.dumps(r.get("matched_counts")), json.dumps(r.get("missed_counts")),
+           json.dumps(r.get("extra_counts"))]
+          for sp, d in data.items() for r in d["label_only"].get("per_image", [])])
+    files.append(p)
+    p = folder / "confusions.csv"
+    _csv(p, ["split", "head", "true", "predicted", "count"],
+         [[sp, h, i["true"], i["predicted"], i["count"]]
+          for sp, d in data.items() for h, items in (d.get("confusions") or {}).items() for i in items])
+    files.append(p)
+    return files
+
+
+def _append_history(base: Path, entry: dict, stamp: str, folder: Path) -> None:
+    hist = base / "history.csv"
+    new = not hist.exists()
+    kp = dict(kpi_values(entry))
+    with hist.open("a", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        if new:
+            writer.writerow(["time", "model", "map50", "map50_95", "precision", "recall", "f1",
+                             "label_score", "consistency", "verdict", "folder"])
+        writer.writerow([stamp, entry["model"], kp["mAP50"], kp["mAP50-95"], kp["Precision"],
+                         kp["Recall"], kp["F1"], kp["Label score"], kp["Consistency"],
+                         (entry.get("diagnosis") or {}).get("verdict", ""), folder.name])
+
+
+# ---------------------------------------------------------------------------
+# rebuild the standard graphs from a run folder's CSV files (no YOLO, no Tk)
+# ---------------------------------------------------------------------------
+def _read_csv_rows(path: Path) -> list[dict]:
+    """Dict rows from a CSV; [] for a missing, empty or unreadable file."""
+    try:
+        with Path(path).open(newline="", encoding="utf-8") as handle:
+            return [row for row in csv.DictReader(handle)]
+    except (OSError, csv.Error, UnicodeDecodeError):
+        return []
+
+
+def _csv_float(value, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _csv_count(value) -> int | float:
+    number = _csv_float(value)
+    return int(number) if number.is_integer() else number
+
+
+def _csv_split(rows: list[dict]) -> str:
+    splits = [str(row.get("split") or "").strip() for row in rows if row.get("split")]
+    return "test" if "test" in splits else (splits[-1] if splits else "")
+
+
+def _csv_title(folder: Path) -> str:
+    return str(_read_json(folder / "meta.json").get("model") or folder.name)
+
+
+def _csv_head_map(rows: list[dict]) -> dict:
+    """Head -> row from the held-out split (all rows if no split column)."""
+    split = _csv_split(rows)
+    use = [r for r in rows if not split or str(r.get("split") or "").strip() == split] or rows
+    out = {}
+    for row in use:
+        head = str(row.get("head") or "").strip()
+        if not head:
+            continue
+        out[head] = {"n": _csv_float(row.get("n")), "found": _csv_float(row.get("found")),
+                     "right": _csv_float(row.get("right")),
+                     "found_frac": _csv_float(row.get("found_frac")),
+                     "label_frac": _csv_float(row.get("label_frac")),
+                     "e2e_frac": _csv_float(row.get("e2e_frac")),
+                     "mean_iou": _csv_float(row.get("mean_iou")),
+                     "problem": row.get("problem") or "OK"}
+    return out
+
+
+def graphs_from_csv(folder: Path, min_acc: float = 0.70) -> list[Path]:
+    """Regenerate the standard PNG graphs from ``<folder>/data/*.csv`` alone.
+
+    Requires only matplotlib (no YOLO, Tk or model inference). Missing or empty
+    CSVs skip just the graph that needs them. Returns the PNGs actually written.
+    """
+    folder = Path(folder)
+    data_dir, graph_dir = folder / "data", folder / "graphs"
+    graph_dir.mkdir(parents=True, exist_ok=True)
+    made: list[Path] = []
+    title = _csv_title(folder)
+
+    def emit(name: str, draw) -> None:
+        out = graph_dir / name
+        try:
+            path = Path(draw(out))
+            if path.is_file():
+                made.append(path)
+                print(f"  wrote {path}")
+        except Exception as exc:
+            print(f"  skipped {name}: {' '.join(str(exc).split())[:120]}")
+
+    summary = _read_csv_rows(data_dir / "summary.csv")
+    if summary:
+        split = _csv_split(summary)
+        row = next((r for r in summary if str(r.get("split") or "").strip() == split), summary[-1])
+        keys = (("map50", "map50"), ("map50_95", "map50_95"), ("precision", "precision"),
+                ("recall", "recall"), ("f1", "f1"))
+        fake = {
+            "model": title,
+            "result": {"heldout": {name: _csv_float(row.get(col)) for name, col in keys},
+                       "consistency": {"agreement": _csv_float(row.get("consistency"))}},
+            "label_only": {"overall": {"overall_label_score": _csv_float(row.get("overall_label_score"))}},
+        }
+        emit("kpi_scores.png", lambda out: g_kpis(fake, min_acc, out))
+
+    head_rows = _read_csv_rows(data_dir / "per_head.csv")
+    if head_rows:
+        by_head = _csv_head_map(head_rows)
+        if by_head:
+            fake = {"model": title, "diagnosis": {
+                "heads": list(by_head), "last_split": "csv",
+                "per_head": {head: {"csv": row} for head, row in by_head.items()}}}
+            emit("heads_found_named_both.png", lambda out: g_heads(fake, min_acc, out))
+            emit("box_vs_label_map.png", lambda out: g_box_vs_label(fake, min_acc, out))
+
+    class_rows = _read_csv_rows(data_dir / "per_class.csv")
+    if class_rows:
+        split = _csv_split(class_rows)
+        use = [r for r in class_rows if not split or str(r.get("split") or "").strip() == split] or class_rows
+        classes = [{"class": r.get("class") or "?", "n": _csv_float(r.get("n")),
+                    "precision": _csv_float(r.get("precision")), "recall": _csv_float(r.get("recall")),
+                    "f1": _csv_float(r.get("f1")), "map50": _csv_float(r.get("map50")),
+                    "map50_95": _csv_float(r.get("map50_95"))} for r in use]
+        fake = {"diagnosis": {"last_split": "csv"},
+                "split_data": {"csv": {"detection": {"per_class": classes}}}}
+        emit("per_class_scores.png", lambda out: g_per_class(fake, out))
+
+    image_rows = _read_csv_rows(data_dir / "per_image.csv")
+    if image_rows and "score" in image_rows[0]:
+        fake = {"label_only": {"per_image": [{"score": _csv_float(r.get("score"))} for r in image_rows]}}
+        emit("image_scores_hist.png", lambda out: g_image_scores(fake, out))
+
+    conf_rows = _read_csv_rows(data_dir / "confusions.csv")
+    if conf_rows and "head" in conf_rows[0]:
+        grouped = defaultdict(list)
+        for row in conf_rows:
+            head = str(row.get("head") or "").strip()
+            if not head:
+                continue
+            grouped[head].append({"true": row.get("true") or "", "predicted": row.get("predicted") or "",
+                                  "count": _csv_count(row.get("count"))})
+        for head, items in grouped.items():
+            if not items:
+                continue
+            emit(f"confusion_{_slug(head)}.png",
+                 lambda out, h=head, i=items: _confusion_plot(i, h, out))
+
+    print(f"Graphs from CSV: {len(made)} written to {graph_dir}")
+    return made
+
+
+# ---------------------------------------------------------------------------
+# one model folder
+# ---------------------------------------------------------------------------
+def _try(notes, label, fn, *args):
+    try:
+        return fn(*args)
+    except Exception as exc:
+        notes.append(f"{label} skipped: {' '.join(str(exc).split())[:120]}")
+        return None
+
+
+def _save_model(entry, viz, folder: Path, payload, fmt_md, min_acc, images, stamp, notes) -> Path:
+    graphs, data_dir, ex_dir = folder / "graphs", folder / "data", folder / "examples"
+    for d in (graphs, data_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    base = folder.parent
+    _append_history(base, entry, stamp, folder)
+    data_files = save_data(entry, data_dir)
+
+    made = []
+    plan = [
+        ("kpi scores", g_kpis, (entry, min_acc, graphs / "kpi_scores.png")),
+        ("heads graph", g_heads, (entry, min_acc, graphs / "heads_found_named_both.png")),
+        ("box-vs-label graph", g_box_vs_label, (entry, min_acc, graphs / "box_vs_label_map.png")),
+        ("split metrics", g_splits, (entry, graphs / "split_metrics.png")),
+        ("drop graph", g_drop, (entry, graphs / "train_test_drop.png")),
+        ("per-class graph", g_per_class, (entry, graphs / "per_class_scores.png")),
+        ("image scores", g_image_scores, (entry, graphs / "image_scores_hist.png")),
+        ("loss curves", g_curves, (viz, graphs / "loss_curves.png")),
+        ("history trend", g_history, (base, entry["model"], graphs / "history_trend.png")),
+    ]
+    if viz:
+        plan += [("confidence histogram", g_conf_hist, (viz, graphs / "confidence_hist.png")),
+                 ("IoU histogram", g_iou_hist, (viz, graphs / "iou_hist.png"))]
+    for label, fn, args in plan:
+        out = _try(notes, f"{entry['model']} {label}", fn, *args)
+        if out:
+            made.append(out)
+    conf_pngs = _try(notes, f"{entry['model']} mix-up graphs", g_confusions, entry, graphs, notes)
+    made += conf_pngs or []
+
+    examples = []
+    if images and viz:
+        ex_dir.mkdir(parents=True, exist_ok=True)
+        examples = _try(notes, f"{entry['model']} example photos", save_examples, entry, viz, ex_dir, notes) or []
+
+    # report.md / report.json / meta.json
+    one = {**payload, "models": [entry], "failures": [],
+           "chart": "graphs/heads_found_named_both.png"}
+    md = fmt_md(one)
+    rel = lambda p: p.relative_to(folder).as_posix()
+    lines = [md.rstrip(), "", "## 10. Gallery (saved in this folder)", ""]
+    for p in made:
+        lines += [f"### {p.stem.replace('_', ' ')}", f"![{p.stem}]({rel(p)})", ""]
+    if examples:
+        lines += ["### Example photos (green = true box, orange = model)", ""]
+        lines += [f"![{p.stem}]({rel(p)})" for p in examples if p.name != "contact_sheet.png"]
+        lines += [""]
+    lines += ["### Data files", ""] + [f"- `{rel(p)}`" for p in data_files] + [""]
+    (folder / "report.md").write_text("\n".join(lines), encoding="utf-8")
+    (folder / "report.json").write_text(json.dumps(one, indent=2, ensure_ascii=False, default=str),
+                                        encoding="utf-8")
+    meta = {"model": entry["model"], "weights": entry.get("weights"), "time": stamp,
+            "splits": payload.get("splits"), "conf": payload.get("conf"),
+            "imgsz": payload.get("imgsz"), "min_head_accuracy": min_acc,
+            "files": {"graphs": len(made), "examples": len(examples), "data": len(data_files)}}
+    (folder / "meta.json").write_text(json.dumps(meta, indent=2, default=str), encoding="utf-8")
+    return folder
+
+
+# ---------------------------------------------------------------------------
+# compare folder (2+ models)
+# ---------------------------------------------------------------------------
+def _compare(entries, vizmap, folder: Path, min_acc, images, notes) -> Path:
+    plt = _plt()
+    folder.mkdir(parents=True, exist_ok=True)
+    names = [e["model"] for e in entries]
+    kp = {e["model"]: dict(kpi_values(e)) for e in entries}
+
+    fig, ax = plt.subplots(figsize=(max(8, 1.6 * len(KPI_NAMES) + 2), 5))
+    w = 0.8 / len(names)
+    for i, n in enumerate(names):
+        vals = [kp[n][k] * 100 for k in KPI_NAMES]
+        bars = ax.bar([p + i * w for p in range(len(KPI_NAMES))], vals, w, label=n)
+        ax.bar_label(bars, labels=[f"{v:.0f}" for v in vals], fontsize=7, padding=2)
+    ax.set_xticks([p + w * (len(names) - 1) / 2 for p in range(len(KPI_NAMES))])
+    ax.set_xticklabels(KPI_NAMES)
+    ax.axhline(min_acc * 100, color="#d62728", linestyle="--")
+    ax.set_ylim(0, 108)
+    ax.set_ylabel("%")
+    ax.set_title("Model comparison - scores on new photos")
+    ax.legend()
+    _save(fig, folder / "kpi_compare.png")
+
+    diff_note = _active_diff_note(entries)
+    per = {e["model"]: {r["head"]: r for r in _head_rows(e)} for e in entries}
+    heads = sorted({r["head"] for e in entries for r in _head_rows(e)})
+    if diff_note and len(per) > 1:
+        # Different category configs: compare ONLY heads every model knows.
+        # Never invent zero rows for a head a model was never trained on.
+        heads = sorted(set.intersection(*[set(rows) for rows in per.values()]))
+    if heads:
+        fig, axes = plt.subplots(3, 1, figsize=(max(8, 1.3 * len(heads) + 3), 10), sharex=True)
+        for ax, key, title in zip(axes, ("found", "named", "both"),
+                                  ("Found the spot", "Named it right", "Both right")):
+            for i, n in enumerate(names):
+                ax.bar([p + i * w for p in range(len(heads))],
+                       [per[n].get(h, {}).get(key, 0.0) * 100 for h in heads], w, label=n)
+            ax.axhline(min_acc * 100, color="#d62728", linestyle="--")
+            ax.set_ylim(0, 105)
+            ax.set_ylabel("%")
+            ax.set_title(title, fontsize=10)
+            ax.grid(axis="y", alpha=0.25)
+        axes[0].legend(ncol=len(names), fontsize=8)
+        axes[-1].set_xticks([p + w * (len(names) - 1) / 2 for p in range(len(heads))])
+        axes[-1].set_xticklabels([h.replace("_", "\n") for h in heads], fontsize=8)
+        _save(fig, folder / "heads_compare.png")
+
+    gaps = [((e.get("result") or {}).get("train") or {}).get("map50") for e in entries]
+    if any(g is not None for g in gaps):
+        fig, ax = plt.subplots(figsize=(7, 4.5))
+        tr = [float(g or 0) * 100 for g in gaps]
+        te = [kp[n]["mAP50"] * 100 for n in names]
+        ax.bar([p - 0.2 for p in range(len(names))], tr, 0.4, label="practice (train)", color=C_FOUND)
+        ax.bar([p + 0.2 for p in range(len(names))], te, 0.4, label="new photos", color=C_BOTH)
+        ax.set_xticks(range(len(names)))
+        ax.set_xticklabels(names)
+        ax.set_ylim(0, 105)
+        ax.set_ylabel("mAP50 %")
+        ax.set_title("Practice vs new photos (smaller gap = steadier)")
+        ax.legend()
+        _save(fig, folder / "gap_compare.png")
+
+    if images:
+        _try(notes, "compare example photos", _compare_examples, entries, vizmap, folder / "compare_examples.png")
+
+    _csv(folder / "compare.csv", ["model", *KPI_NAMES, "verdict"],
+         [[n, *(kp[n][k] for k in KPI_NAMES), (e.get("diagnosis") or {}).get("verdict", "")]
+          for n, e in zip(names, entries)])
+    best = {k: max(names, key=lambda n: kp[n][k]) for k in KPI_NAMES}
+    md = ["# Model comparison", "", "| Model | " + " | ".join(KPI_NAMES) + " | Verdict |",
+          "|---|" + "---:|" * len(KPI_NAMES) + "---|"]
+    if diff_note:
+        md += ["", diff_note,
+               "Only heads known by every model are compared below; "
+               "untrained heads are never shown as zeros."]
+    for n, e in zip(names, entries):
+        md.append(f"| {n} | " + " | ".join(
+            (f"**{kp[n][k]:.0%}**" if best[k] == n else f"{kp[n][k]:.0%}") for k in KPI_NAMES)
+            + f" | {(e.get('diagnosis') or {}).get('verdict', '')} |")
+    md += ["", "Bold = best in that column.", ""]
+    if heads:
+        md += ["## Best model per head (both right %)", "", "| Head | " + " | ".join(names) + " | Winner |",
+               "|---|" + "---:|" * len(names) + "---|"]
+        for h in heads:
+            vals = {n: per[n].get(h, {}).get("both", 0.0) for n in names}
+            md.append(f"| {h} | " + " | ".join(f"{vals[n]:.0%}" for n in names)
+                      + f" | {max(vals, key=vals.get)} |")
+        md.append("")
+    for png in sorted(folder.glob("*.png")):
+        md += [f"### {png.stem.replace('_', ' ')}", f"![{png.stem}]({png.name})", ""]
+    (folder / "compare.md").write_text("\n".join(md), encoding="utf-8")
+    (folder / "compare.json").write_text(
+        json.dumps({"models": names, "kpis": kp, "active_class_note": diff_note}, indent=2),
+        encoding="utf-8")
+    return folder
+
+
+def _compare_examples(entries, vizmap, path: Path):
+    from PIL import Image, ImageDraw
+    pop = _popup_mod()
+    usable = [e for e in entries if vizmap.get(e["model"])]
+    if len(usable) < 2:
+        raise ValueError("needs 2 models with photos")
+    scores = {e["model"]: {r["image"]: r.get("score", 0.0)
+                           for r in (e.get("label_only") or {}).get("per_image", [])} for e in usable}
+    common = set.intersection(*(set(s) for s in scores.values()))
+    if not common:
+        raise ValueError("no shared photos")
+    spread = {i: max(s[i] for s in scores.values()) - min(s[i] for s in scores.values()) for i in common}
+    mean = {i: sum(s[i] for s in scores.values()) / len(scores) for i in common}
+    order = sorted(common, key=lambda i: (-spread[i], mean[i]))[:4]
+    w, rows = 360, []
+    for image in order:
+        cells = []
+        for e in usable:
+            v = vizmap[e["model"]]
+            d = next((x for x in v["det_records"] if x["image"] == image), None)
+            src = pop.find_image(v["dataset"], v["split"], image)
+            img = pop.render_example(src, d["gts"], d["preds"], max_w=w) if d and src else None
+            if img is None:
+                raise ValueError("photo missing")
+            cap = Image.new("RGB", (w, img.height + 18), "white")
+            cap.paste(img, (0, 18))
+            ImageDraw.Draw(cap).text((2, 2), f"{e['model']}  {scores[e['model']][image]:.0%}", fill="#222")
+            cells.append(cap)
+        rows.append(cells)
+    h = [max(c.height for c in r) for r in rows]
+    sheet = Image.new("RGB", (len(usable) * (w + 6) + 6, sum(h) + 6 * (len(rows) + 1)), "white")
+    y = 6
+    for r, rh in zip(rows, h):
+        for k, c in enumerate(r):
+            sheet.paste(c, (6 + k * (w + 6), y))
+        y += rh + 6
+    sheet.save(path)
+    return path
+
+
+# ---------------------------------------------------------------------------
+# public entry point
+# ---------------------------------------------------------------------------
+def save_run_folders(payload: dict, viz: dict | None, base, format_markdown, min_acc: float,
+                     images: bool = True, stamp: str | None = None) -> tuple[dict, list[str]]:
+    """Write one folder per tested model (+ a compare folder). Returns (folders, notes).
+
+    folders maps model name -> Path; the compare folder is under "__compare__".
+    """
+    stamp = stamp or datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    base = Path(base)
+    base.mkdir(parents=True, exist_ok=True)
+    viz = viz or {}
+    notes: list[str] = []
+    folders: dict = {}
+    ok = [e for e in payload.get("models", []) if e.get("result")]
+    for entry in ok:
+        folder = base / f"{_slug(entry['model'])}_{stamp}"
+        try:
+            folders[entry["model"]] = _save_model(entry, viz.get(entry["model"]), folder, payload,
+                                                  format_markdown, min_acc, images, stamp, notes)
+        except Exception as exc:
+            notes.append(f"{entry['model']}: run folder incomplete ({' '.join(str(exc).split())[:150]})")
+    if len(ok) > 1:
+        try:
+            folders["__compare__"] = _compare(ok, viz, base / f"compare_{stamp}", min_acc, images, notes)
+        except Exception as exc:
+            notes.append(f"compare folder incomplete ({' '.join(str(exc).split())[:150]})")
+    return folders, notes
+
+
+# ---------------------------------------------------------------------------
+# Evaluation / orchestration / CLI
+#
+# This part is deliberately self-contained.  It never imports the deleted
+# evaluate.py / evaluate_labels.py / diagnose_heads.py modules.  Ultralytics,
+# Tkinter, Pillow and matplotlib are imported lazily, so `--help` stays light.
+# ---------------------------------------------------------------------------
+
+ROOT = Path(__file__).resolve().parent
+TRAIN_ROOT = ROOT.parent
+MULTI_ROOT = TRAIN_ROOT / "multi-models"
+DEFAULT_DATASET = MULTI_ROOT / "dataset"
+DEFAULT_OUT = TRAIN_ROOT / "runs" / "tester"
+CONFIG_PATH = ROOT / "tester_config.json"
+HELP_PATH = ROOT / "tester_help.json"
+IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+ALL_SPLITS = ("train", "val", "test")
+
+FORMULAS = {
+    "IoU": "intersection(box_pred, box_true) / union(box_pred, box_true)",
+    "TP/FP/FN": "a detection is TP when IoU >= 0.5 and the class matches; otherwise FP; "
+                "an unmatched ground-truth box is FN",
+    "Precision": "TP / (TP + FP)",
+    "Recall": "TP / (TP + FN)",
+    "F1": "2 * Precision * Recall / (Precision + Recall)",
+    "AP50": "101-point interpolated area under the precision-recall curve at IoU=0.5",
+    "mAP50 / mAP50-95": "mean AP50 over classes / mean AP over IoU 0.50,0.55,...,0.95",
+    "found% (box)": "same-head ground-truth box has a predicted box with IoU >= 0.5",
+    "label% (given box)": "right value / found boxes of that head",
+    "e2e%": "right value / ground-truth boxes of that head (= found% * label%)",
+    "Label-only score": "class names only: a true label is correct when predicted at least once "
+                        "(any confidence); duplicates of a correct label are not penalised; "
+                        "different-value extras are reported but not subtracted",
+    "Per-image score": "matched true labels / max(1, true labels); duplicates of a correct label "
+                       "are not penalised; extra labels are listed separately and do not subtract",
+    "Wilson 95% CI": "p_adj = (p + z^2/2n) / (1 + z^2/n); "
+                     "half = z*sqrt(p(1-p)/n + z^2/(4n^2)) / (1 + z^2/n); z = 1.96",
+    "Consistency": "matched detections whose predicted value equals the original sidecar "
+                   "attribute / matched detections checked",
+    "Train-new-photo gap": "train score - held-out score; overfit if > 0.15, "
+                           "underfit when both scores are low",
+}
+
+FORMULA_MD = """## Formulas used for every number in this report
+
+```
+IoU           = intersection(pred, true) / union(pred, true)
+TP / FP / FN  = IoU >= 0.5 and same head/class -> TP; extra detection -> FP;
+                unmatched ground-truth box -> FN
+Precision     = TP / (TP + FP)
+Recall        = TP / (TP + FN)
+F1            = 2 * Precision * Recall / (Precision + Recall)
+AP50          = 101-point interpolated area under the precision-recall curve (IoU=0.5)
+mAP50-95      = mean AP over IoU 0.50, 0.55, ..., 0.95 and over classes
+found% (box)  = ground-truth box has a SAME-HEAD predicted box with IoU >= 0.5
+label%        = right value / found boxes of that head
+e2e%          = right value / all ground-truth boxes of that head
+Label score   = names only: a true label is right if predicted at least once (any confidence)
+                duplicates of a correct label are not penalised
+Per-photo     = matched true labels / max(1, true labels)
+                extra (different-value) labels are listed but do NOT lower this score
+Wilson CI     = adjusted p +/- z*sqrt(p(1-p)/n + z^2/(4n^2)) / (1 + z^2/n), z=1.96
+Consistency   = matched detections agreeing with the original JSON sidecar / checked
+Gap           = train score - held-out score (overfit above 0.15)
+```
+
+In plain words: if the model says "pattern plain" three times and there is one real
+"pattern plain", it counts once - duplicates of a correct label are not penalised.
+Naming a *different* value (for example "neck v" instead of "neck crew") is reported
+as an extra, but extras never subtract from the main accuracy score.
+
+"""
+
+_SIBLINGS: dict = {}
+
+
+def _sibling(name: str):
+    """Import a sibling module (predict_image / select_models) lazily."""
+    if name not in _SIBLINGS:
+        import importlib.util
+        path = ROOT / f"{name}.py"
+        spec = importlib.util.spec_from_file_location(f"raja_{name}", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Missing sibling module: {path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _SIBLINGS[name] = mod
+    return _SIBLINGS[name]
+
+
+def _load_yolo(weights: Path):
+    """Lazy Ultralytics import (kept separate so it can be stubbed in tests)."""
+    from ultralytics import YOLO
+    return YOLO(str(weights))
+
+
+def _read_json(path) -> dict:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _read_yaml(path) -> dict:
+    try:
+        import yaml
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _yaml_names(data: dict) -> list[str]:
+    names = data.get("names") if isinstance(data, dict) else None
+    if isinstance(names, dict):
+        def key(item):
+            try:
+                return int(item)
+            except (TypeError, ValueError):
+                return str(item)
+        return [str(names[k]) for k in sorted(names, key=key)]
+    if isinstance(names, (list, tuple)):
+        return [str(n) for n in names]
+    return []
+
+
+def _task_config(name: str) -> dict:
+    tasks = _read_yaml(TRAIN_ROOT / "tasks.yaml")
+    cfg = tasks.get(name)
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _meta_for(name: str, weights: Path, meta=None) -> dict:
+    if isinstance(meta, dict) and meta:
+        return meta
+    candidates = [
+        weights.parent / f"{name}.meta.json",
+        MULTI_ROOT / f"{name}.meta.json",
+        TRAIN_ROOT / f"{name}.meta.json",
+    ]
+    for path in candidates:
+        data = _read_json(path)
+        if data:
+            return data
+    cfg = _read_json(MULTI_ROOT / "config.json")
+    if cfg:
+        return cfg
+    return {}
+
+
+def _resolve_dataset(meta: dict, explicit=None, bases=()) -> Path:
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit))
+    for key in ("dataset", "dataset_path", "dataset_dir"):
+        raw = meta.get(key)
+        if raw:
+            candidates.append(Path(str(raw)))
+    candidates.append(DEFAULT_DATASET)
+    for cand in candidates:
+        options = [cand] if cand.is_absolute() else [base / cand for base in bases]
+        for option in options:
+            if option.is_dir():
+                return option.resolve()
+    return Path(explicit).resolve() if explicit else DEFAULT_DATASET.resolve()
+
+
+def _context(weights, *, name=None, meta=None, dataset=None, imgsz=None) -> dict:
+    path = Path(weights).resolve()
+    if not name:
+        try:
+            name = _sibling("select_models").task_name(path)
+        except Exception:
+            name = path.stem
+    meta = _meta_for(name, path, meta)
+    ds = _resolve_dataset(meta, dataset, (path.parent, path.parent.parent,
+                                          MULTI_ROOT, TRAIN_ROOT, ROOT))
+    task = _task_config(name)
+    names = []
+    classes = meta.get("classes")
+    if isinstance(classes, dict):
+        names = [str(v) for v in classes.values()]
+    elif isinstance(classes, (list, tuple)) and classes:
+        names = [str(v) for v in classes]
+    if not names:
+        names = _yaml_names(_read_yaml(ds / "data.yaml"))
+    if not names and isinstance(task.get("classes"), dict):
+        aliases = set()
+        for vals in task["classes"].values():
+            aliases.update(str(v) for v in (vals if isinstance(vals, (list, tuple)) else [vals]))
+        names = sorted(aliases)
+    if not imgsz:
+        params = meta.get("params") if isinstance(meta.get("params"), dict) else {}
+        imgsz = (meta.get("imgsz") or params.get("imgsz") or task.get("imgsz")
+                 or _read_json(MULTI_ROOT / "config.json").get("imgsz") or 640)
+    return {"weights": path, "name": str(name), "meta": meta, "dataset": ds,
+            "names": names, "imgsz": int(imgsz), "task": task}
+
+
+def _image_paths(dataset: Path, split: str) -> list[Path]:
+    found = []
+    for folder in (dataset / "images" / split, dataset / split):
+        if folder.is_dir():
+            found += [p for p in sorted(folder.iterdir())
+                      if p.is_file() and p.suffix.lower() in IMG_EXT]
+        if found:
+            break
+    return found
+
+
+def _label_path(dataset: Path, split: str, image: Path) -> Path:
+    for folder in (dataset / "labels" / split, dataset / "labels"):
+        path = folder / f"{image.stem}.txt"
+        if path.is_file():
+            return path
+    return dataset / "labels" / split / f"{image.stem}.txt"
+
+
+def _image_size(path: Path, imgsz: int = 640) -> tuple[int, int]:
+    try:
+        from PIL import Image
+        with Image.open(path) as img:
+            return int(img.width), int(img.height)
+    except Exception:
+        return int(imgsz), int(imgsz)
+
+
+def _values(obj) -> list[float]:
+    if hasattr(obj, "tolist"):
+        obj = obj.tolist()
+    if isinstance(obj, (list, tuple)):
+        if obj and isinstance(obj[0], (list, tuple)):
+            return _values(obj[0])
+        out = []
+        for value in obj:
+            try:
+                out.append(float(value))
+            except (TypeError, ValueError):
+                pass
+        return out
+    if isinstance(obj, (int, float)):
+        return [float(obj)]
+    return []
+
+
+def _extract_predictions(result, names: list[str]):
+    """Yield (class name, confidence, xyxy box) from one Ultralytics result."""
+    boxes = getattr(result, "boxes", None)
+    if boxes is None:
+        return
+    for i in range(len(boxes)):
+        box = boxes[i] if hasattr(boxes, "__getitem__") else None
+        if isinstance(box, dict):
+            name = box.get("name") or box.get("cls") or box.get("class") or ""
+            conf = box.get("conf", box.get("confidence", 1.0))
+            xyxy = box.get("box", box.get("xyxy", []))
+        elif hasattr(box, "xyxy") and not hasattr(boxes, "xyxy"):
+            xyxy = _values(box.xyxy)
+            cls_val = _values(getattr(box, "cls", []))
+            conf_val = _values(getattr(box, "conf", []))
+            idx = int(cls_val[0]) if cls_val else i
+            if isinstance(names, dict):
+                name = names.get(idx, names.get(str(idx), str(idx)))
+            elif 0 <= idx < len(names):
+                name = names[idx]
+            else:
+                name = str(idx)
+            conf = conf_val[0] if conf_val else 1.0
+        else:
+            xyxy = getattr(boxes, "xyxy", None)
+            xyxy = _values(xyxy[i]) if xyxy is not None else []
+            cls_attr = getattr(boxes, "cls", None)
+            conf_attr = getattr(boxes, "conf", None)
+            cls_val = _values(cls_attr[i]) if cls_attr is not None else []
+            conf_val = _values(conf_attr[i]) if conf_attr is not None else []
+            idx = int(cls_val[0]) if cls_val else i
+            if isinstance(names, dict):
+                name = names.get(idx, names.get(str(idx), str(idx)))
+            elif 0 <= idx < len(names):
+                name = names[idx]
+            else:
+                name = str(idx)
+            conf = conf_val[0] if conf_val else 1.0
+        values = _values(xyxy)
+        if len(values) < 4:
+            continue
+        try:
+            conf = float(conf)
+        except (TypeError, ValueError):
+            conf = 1.0
+        yield str(name), conf, tuple(values[:4])
+
+
+def _head_value(name: str, pi, schema) -> tuple[str, str]:
+    """(head, value) using predict_image's single source of head rules."""
+    try:
+        _garment, head, value = pi._parse_head_class(name, schema=schema)
+    except Exception:
+        parts = str(name).lower().replace("-", "_").split("_")
+        head, value = parts[0] if parts else "other", "_".join(parts[1:])
+    return str(head or "other"), str(value or "")
+
+
+def _load_categories_config(weights, name=None) -> tuple[dict | None, str]:
+    """Load ``train/multi-models/<version>.categories.json`` (authoritative).
+
+    Returns ``(config, warning)``. A missing file is fine (``(None, "")``);
+    an existing but corrupt/unusable file yields ``(None, warning)`` so the
+    caller can fall back to model.names / meta.json and still report clearly.
+    """
+    version = ""
+    try:
+        text = str(weights)
+        version = Path(text[:-3] if text.lower().endswith(".pt") else text).name
+    except Exception:
+        version = ""
+    candidates = []
+    for value in (name, version):
+        value = str(value or "").strip()
+        if value and value not in candidates:
+            candidates.append(value)
+    for value in candidates:
+        path = MULTI_ROOT / f"{value}.categories.json"
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return None, (f"Categories config {path.name} was unreadable "
+                          f"({' '.join(str(exc).split())[:80]}); "
+                          "fell back to the model's own classes.")
+        if not isinstance(data, dict):
+            return None, (f"Categories config {path.name} was malformed; "
+                          "fell back to the model's own classes.")
+        classes = data.get("classes")
+        if not isinstance(classes, (list, tuple)) or not classes \
+                or not all(str(item).strip() for item in classes):
+            return None, (f"Categories config {path.name} has no usable classes; "
+                          "fell back to the model's own classes.")
+        return data, ""
+    return None, ""
+
+
+def _normalise_heads(trained_heads) -> dict[str, dict]:
+    """Sanitise ``trained_heads`` from a categories config for reporting."""
+    out: dict[str, dict] = {}
+    if not isinstance(trained_heads, dict):
+        return out
+    for head, info in trained_heads.items():
+        head = str(head or "").strip()
+        if not head:
+            continue
+        info = info if isinstance(info, dict) else {}
+        values = [str(v).strip() for v in (info.get("values") or [])
+                  if str(v).strip()]
+        counts = {}
+        raw_counts = info.get("counts") if isinstance(info.get("counts"), dict) else {}
+        for value, count in raw_counts.items():
+            try:
+                counts[str(value)] = int(count)
+            except (TypeError, ValueError):
+                continue
+        out[head] = {"values": values, "counts": counts}
+    return out
+
+
+def _active_class_info(names, pi, schema, source: str, dataset_names=(),
+                       trained_heads=None) -> dict:
+    """Describe the model's OWN class set - the only parts this model knows.
+
+    ``names`` comes from a categories.json when present (authoritative),
+    otherwise ``model.names``, otherwise meta.json / config.json / tasks.yaml
+    via :func:`_context`. Dataset classes the model cannot produce are recorded
+    as skipped and are never scored (see :func:`_evaluate_split`).
+    """
+    active, seen = [], set()
+    for raw in (names or []):
+        name = str(raw).strip()
+        if name and name not in seen:
+            seen.add(name)
+            active.append(name)
+    heads = _normalise_heads(trained_heads)
+    by_head: dict[str, list[str]] = {}
+    if heads:
+        for head, info in heads.items():
+            values = list(info["values"])
+            for value in info["counts"]:
+                if value not in values:
+                    values.append(value)
+            by_head[head] = values
+    for name in active:
+        try:
+            _garment, head, value = pi._parse_head_class(name, schema=schema)
+        except Exception:
+            head, value = _head_value(name, pi, schema)
+            value = value or name
+        head = str(head or "other")
+        display = str(value or "").replace("_", " ") or name
+        values = by_head.setdefault(head, [])
+        if display not in values:
+            values.append(display)
+    parts = [f"{', '.join(values)} ({head})" for head, values in by_head.items() if values]
+    tested_only = "Tested only: " + (
+        ", ".join(f"{head.replace('_', ' ').title()} ({', '.join(values)})"
+                  for head, values in by_head.items() if values)
+        if by_head else (", ".join(active) if active else "none"))
+    skipped = [str(n) for n in (dataset_names or [])
+               if str(n).strip() and str(n) not in seen]
+    summary = "Tested only the parts this model knows: " + (
+        "; ".join(parts) if parts else (", ".join(active) if active else "none"))
+    return {"names": active, "by_head": by_head, "summary": summary,
+            "tested_only": tested_only, "trained_heads": heads,
+            "source": source, "skipped": skipped, "skipped_count": len(skipped)}
+
+
+def _active_diff_note(entries) -> str:
+    """Warn when the selected models know different parts (not comparable)."""
+    sets = []
+    for entry in (entries or []):
+        if not isinstance(entry, dict) or entry.get("status") == "failed":
+            continue
+        active = (entry.get("active_classes") or {}).get("names")
+        if not isinstance(active, (list, tuple)):
+            active = (entry.get("result") or {}).get("classes") or []
+        names = {str(n) for n in active}
+        heads = sorted((entry.get("active_classes") or {}).get("by_head") or {})
+        detail = ", ".join(sorted(names)) or "none"
+        if len(detail) > 90:
+            detail = detail[:87] + "..."
+        sets.append((str(entry.get("model", "?")), names, heads, detail))
+    if len(sets) < 2:
+        return ""
+    first = sets[0][1]
+    if all(other == first for _name, other, _h, _d in sets[1:]):
+        return ""
+    detail = "; ".join(f"{name} knows {len(names)} part(s): {text}"
+                       for name, names, _heads, text in sets)
+    return ("Note: these models do NOT know the same parts, so their scores are not "
+            f"directly comparable and are NOT merged ({detail}). "
+            "Each report and popup uses only its own active classes.")
+
+
+def _wilson(k: int, n: int) -> list[float]:
+    if n <= 0:
+        return [0.0, 0.0]
+    z = 1.96
+    p = k / n
+    den = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / den
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / den
+    return [round(max(0.0, centre - half), 6), round(min(1.0, centre + half), 6)]
+
+
+def _interpolated_ap(precisions: list[float], recalls: list[float]) -> float:
+    best = [0.0] * 101
+    for precision, recall in zip(precisions, recalls):
+        for point in range(101):
+            if point / 100 <= recall:
+                best[point] = max(best[point], precision)
+    return sum(best) / 101.0
+
+
+def _detection_metrics(gt_by_image: dict, pred_by_image: dict) -> dict:
+    """Simple 101-point mAP50 / mAP50-95, plus precision, recall and F1."""
+    thresholds = [0.5 + 0.05 * i for i in range(10)]
+    classes = sorted({name for rows in gt_by_image.values() for name, _box in rows}
+                     | {name for rows in pred_by_image.values() for name, _c, _b in rows})
+    per_class = []
+    ap50s, ap5095s = [], []
+    total_tp = total_fp = total_fn = 0
+    for cls in classes:
+        gt_count = sum(1 for rows in gt_by_image.values() for name, _b in rows if name == cls)
+        preds = sorted([(conf, img, box)
+                        for img, rows in pred_by_image.items()
+                        for name, conf, box in rows if name == cls],
+                       key=lambda item: -item[0])
+        aps, final = [], None
+        for threshold in thresholds:
+            used = defaultdict(set)
+            hits, misses = [], []
+            for _conf, img, box in preds:
+                gts = [b for n, b in gt_by_image.get(img, []) if n == cls]
+                best_i, best_iou = -1, 0.0
+                for index, gt_box in enumerate(gts):
+                    if index in used[img]:
+                        continue
+                    value = _iou(box, gt_box)
+                    if value > best_iou:
+                        best_i, best_iou = index, value
+                if best_i >= 0 and best_iou >= threshold:
+                    used[img].add(best_i)
+                    hits.append(1.0)
+                    misses.append(0.0)
+                else:
+                    hits.append(0.0)
+                    misses.append(1.0)
+            tp = fp = 0
+            precisions, recalls = [], []
+            for hit, miss in zip(hits, misses):
+                tp += hit
+                fp += miss
+                precisions.append(tp / (tp + fp) if tp + fp else 0.0)
+                recalls.append(tp / gt_count if gt_count else 0.0)
+            aps.append(_interpolated_ap(precisions, recalls))
+            if threshold == 0.5:
+                final = (int(tp), int(fp), max(0, gt_count - int(tp)))
+        ap50 = aps[0]
+        ap5095 = sum(aps) / len(aps)
+        tp, fp, fn = final if final else (0, 0, gt_count)
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / gt_count if gt_count else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+        per_class.append({"class": cls, "n": gt_count,
+                          "precision": round(precision, 6), "recall": round(recall, 6),
+                          "f1": round(f1, 6), "map50": round(ap50, 6),
+                          "map50_95": round(ap5095, 6)})
+        if gt_count or preds:
+            ap50s.append(ap50)
+            ap5095s.append(ap5095)
+        total_tp += tp
+        total_fp += fp
+        total_fn += fn
+    precision = total_tp / (total_tp + total_fp) if total_tp + total_fp else 0.0
+    recall = total_tp / (total_tp + total_fn) if total_tp + total_fn else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return {"map50": round(sum(ap50s) / len(ap50s), 6) if ap50s else 0.0,
+            "map50_95": round(sum(ap5095s) / len(ap5095s), 6) if ap5095s else 0.0,
+            "precision": round(precision, 6), "recall": round(recall, 6),
+            "f1": round(f1, 6), "tp": total_tp, "fp": total_fp, "fn": total_fn,
+            "n": sum(int(row["n"]) for row in per_class), "per_class": per_class}
+
+
+def _flatten_sidecar(data, out: dict, prefix: str = "") -> None:
+    if isinstance(data, dict):
+        for key, value in data.items():
+            _flatten_sidecar(value, out, f"{prefix}_{key}" if prefix else str(key))
+    elif isinstance(data, list):
+        for value in data[:20]:
+            _flatten_sidecar(value, out, prefix)
+    elif isinstance(data, (str, int, float)) and prefix:
+        out.setdefault(prefix.lower().replace(" ", "_"), str(data).lower().replace(" ", "_"))
+
+
+def _sidecar_consistency(matches: list[dict], data_dir, pi, schema) -> dict:
+    """Best-effort agreement with the original JSON sidecars (if present)."""
+    note = "predicted value compared with the matching sidecar attribute"
+    base = Path(data_dir) if data_dir else ROOT.parent / "data"
+    index = {}
+    try:
+        for path in base.rglob("*.json"):
+            _flatten_sidecar(_read_json(path), index.setdefault(path.stem, {}))
+    except OSError:
+        pass
+    checked = agree = wrong = missing = no_head = 0
+    by_class = Counter()
+    for item in matches:
+        sidecar = index.get(Path(item["image"]).stem)
+        if not sidecar:
+            missing += 1
+            continue
+        head, predicted = _head_value(item["predicted"], pi, schema)
+        expected = sidecar.get(head)
+        if expected is None:
+            no_head += 1
+            continue
+        checked += 1
+        _, true_value = _head_value(item["true"], pi, schema)
+        if str(expected).strip("_") == str(true_value).strip("_") == str(predicted).strip("_"):
+            agree += 1
+            by_class[item["true"]] += 1
+        else:
+            wrong += 1
+    return {"note": note, "agreement": round(agree / checked, 6) if checked else 0.0,
+            "matched_boxes": len(matches), "label_checked": checked,
+            "wrong_class": wrong, "missing_sidecar": missing,
+            "regions_without_matching_class": no_head,
+            "by_class": dict(by_class)}
+
+
+def _evaluate_split(ctx: dict, split: str, conf: float, device, pi, schema, data_dir) -> dict:
+    """Run one model on one split and return detection, label-only and head stats."""
+    ds, model = ctx["dataset"], ctx["model"]
+    # ONLY the parts this model actually knows are ever scored.  ctx["names"]
+    # is the model's own id->name map (not a generic dataset data.yaml).
+    active = set((ctx.get("active_classes") or {}).get("names") or ctx.get("names") or [])
+    gt_by_image, pred_by_image = {}, {}
+    det_records, label_rows, matches, seen_inputs = [], [], [], []
+    stats = defaultdict(lambda: {"n": 0, "found": 0, "right": 0, "iou": 0.0})
+    confusions = Counter()
+    label_by_class = defaultdict(lambda: {"support": 0, "predicted_count": 0, "tp": 0})
+    for image in _image_paths(ds, split):
+        width, height = _image_size(image, ctx["imgsz"])
+        kwargs = dict(conf=conf, imgsz=ctx["imgsz"], verbose=False)
+        if device:
+            kwargs["device"] = device
+        try:
+            results = model.predict(str(image), **kwargs)
+        except TypeError:
+            results = model.predict(str(image), conf=conf, imgsz=ctx["imgsz"], verbose=False)
+        predictions = []
+        for result in results or []:
+            for name, confidence, box in _extract_predictions(result, ctx["names"]):
+                if active and str(name) not in active:
+                    continue  # a part this model was never trained to know
+                predictions.append((name, confidence, box))
+                seen_inputs.append({"label": name, "confidence": confidence})
+        gts = []
+        label_file = _label_path(ds, split, image)
+        if label_file.is_file():
+            for line in label_file.read_text(encoding="utf-8").splitlines():
+                parts = line.strip().split()
+                if len(parts) < 5:
+                    continue
+                try:
+                    cls_id = int(float(parts[0]))
+                    cx, cy, w, h = (float(v) for v in parts[1:5])
+                except ValueError:
+                    continue
+                names = ctx["names"]
+                if isinstance(names, dict):
+                    name = str(names.get(cls_id, names.get(str(cls_id), cls_id)))
+                elif 0 <= cls_id < len(names):
+                    name = str(names[cls_id])
+                else:
+                    name = str(cls_id)
+                if active and name not in active:
+                    continue  # a label this model does not know - do not score it
+                box = ((cx - w / 2) * width, (cy - h / 2) * height,
+                       (cx + w / 2) * width, (cy + h / 2) * height)
+                gts.append((name, box))
+        gt_by_image[image.name] = gts
+        pred_by_image[image.name] = predictions
+        det_records.append({"image": image.name, "gts": gts,
+                            "preds": [(n, c, b) for n, c, b in predictions]})
+        used = set()
+        for gt_name, gt_box in gts:
+            head, true_value = _head_value(gt_name, pi, schema)
+            row = stats[head]
+            row["n"] += 1
+            label_by_class[gt_name]["support"] += 1
+            best_i, best_iou, best_pred = -1, 0.0, None
+            for index, (pred_name, _conf, pred_box) in enumerate(predictions):
+                if index in used:
+                    continue
+                pred_head, _pred_value = _head_value(pred_name, pi, schema)
+                if pred_head != head:
+                    continue
+                iou = _iou(gt_box, pred_box)
+                if iou > best_iou:
+                    best_i, best_iou, best_pred = index, iou, pred_name
+            if best_i >= 0 and best_iou >= 0.5:
+                used.add(best_i)
+                row["found"] += 1
+                row["iou"] += best_iou
+                # "Named it right" means: a same-head prediction with the correct
+                # value overlaps this true box. A duplicate of the right value is
+                # correct too, even if another value happened to score a higher IoU.
+                named_pred = None
+                for pred_name, _conf, pred_box in predictions:
+                    pred_head, pred_value = _head_value(pred_name, pi, schema)
+                    if (pred_head == head and pred_value == true_value
+                            and _iou(gt_box, pred_box) >= 0.5):
+                        named_pred = pred_name
+                        break
+                if named_pred is None:
+                    named_pred = best_pred
+                    confusions[(head, gt_name, best_pred)] += 1
+                else:
+                    row["right"] += 1
+                    label_by_class[gt_name]["tp"] += 1
+                matches.append({"image": image.name, "true": gt_name,
+                                "predicted": named_pred})
+        true_counts = Counter(name for name, _box in gts)
+        pred_counts = Counter(name for name, _c, _b in predictions)
+        for name, count in pred_counts.items():
+            label_by_class[name]["predicted_count"] += count
+        # Bag-of-labels rule: a true label is correct if it was predicted at least
+        # once (any confidence). More predictions of that SAME label are not extra
+        # and never lower the score. Only a different value counts as an extra.
+        matched = {name: 1 for name in true_counts if pred_counts.get(name, 0) > 0}
+        missed = {name: 1 for name in true_counts if pred_counts.get(name, 0) == 0}
+        extra = {name: count for name, count in pred_counts.items() if name not in true_counts}
+        hits = sum(matched.values())
+        misses = sum(missed.values())
+        extras = sum(extra.values())
+        true_labels = len(true_counts)
+        try:
+            grouped = pi.format_grouped_heads(pi.group_predictions(seen_inputs[-len(predictions):])) \
+                if predictions else "none"
+        except Exception:
+            grouped = "none"
+        label_rows.append({
+            "image": image.name,
+            "score": round(hits / max(1, true_labels), 6),
+            "true_counts": dict(true_counts), "matched_counts": matched,
+            "missed_counts": missed, "extra_counts": extra, "grouped": grouped,
+        })
+
+    detection = _detection_metrics(gt_by_image, pred_by_image)
+    # Same rule as each photo: count a true label once when it was predicted at
+    # least once. Duplicate predictions of that correct label are not extra, so
+    # they cannot lower the main score; only different values are reported extra.
+    matched_total = sum(sum(r["matched_counts"].values()) for r in label_rows)
+    missed_total = sum(sum(r["missed_counts"].values()) for r in label_rows)
+    extra_total = sum(sum(r["extra_counts"].values()) for r in label_rows)
+    tp, fp, fn = matched_total, extra_total, missed_total
+    true_total = tp + fn
+    pred_total = tp + fp
+    precision = tp / pred_total if pred_total else 0.0
+    recall = tp / true_total if true_total else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    class_hits, class_missed, class_extra = Counter(), Counter(), Counter()
+    for rec in label_rows:
+        class_hits.update(rec["matched_counts"])
+        class_missed.update(rec["missed_counts"])
+        class_extra.update(rec["extra_counts"])
+    per_class_labels = []
+    names_all = set(label_by_class) | set(class_hits) | set(class_missed) | set(class_extra)
+    for name in sorted(names_all):
+        support = int(label_by_class[name]["support"])
+        hits = int(class_hits[name])
+        fp_class = int(class_extra[name])
+        fn_class = int(class_missed[name])
+        prec = hits / (hits + fp_class) if hits + fp_class else 0.0
+        rec = hits / (hits + fn_class) if hits + fn_class else 0.0
+        per_class_labels.append({
+            "class": name, "support": support, "predicted_count": hits + fp_class,
+            "tp": hits, "fp": fp_class, "fn": fn_class,
+            "precision": round(prec, 6), "recall": round(rec, 6),
+            "f1": round(2 * prec * rec / (prec + rec), 6) if prec + rec else 0.0,
+            "accuracy_like": round(rec, 6),
+        })
+    label_only = {
+        "task": ctx["name"], "weights": ctx["weights"].name,
+        "dataset": str(ds), "split": split, "split_used": split,
+        "classes": ctx["names"], "note": "box position was NOT checked",
+        "overall": {"images": len(label_rows), "true_labels": true_total,
+                    "predicted_labels": pred_total, "tp": tp, "fp": fp, "fn": fn,
+                    "precision": round(precision, 6), "recall": round(recall, 6),
+                    "f1": round(f1, 6),
+                    "overall_label_score": round(tp / max(1, true_total), 6),
+                    "mean_image_score": round(sum(r["score"] for r in label_rows)
+                                              / len(label_rows), 6) if label_rows else 0.0},
+        "per_class": per_class_labels, "per_image": label_rows, "warnings": [],
+    }
+    per_head = {}
+    for head, row in stats.items():
+        n = row["n"]
+        found, right = row["found"], row["right"]
+        per_head[head] = {
+            "n": n, "found": found, "right": right, "iou": round(row["iou"], 6),
+            "found_frac": round(found / n, 6) if n else 0.0,
+            "label_frac": round(right / found, 6) if found else 0.0,
+            "e2e_frac": round(right / n, 6) if n else 0.0,
+            "mean_iou": round(row["iou"] / found, 6) if found else 0.0,
+        }
+    confusion_rows = [{"true": true, "predicted": predicted, "count": count}
+                      for (head, true, predicted), count in sorted(
+                          confusions.items(), key=lambda kv: (-kv[1], kv[0]))]
+    return {"detection": detection, "label_only": label_only, "per_head": per_head,
+            "confusions": confusion_rows, "consistency": _sidecar_consistency(
+                matches, data_dir, pi, schema),
+            "det_records": det_records, "seen_inputs": seen_inputs}
+
+
+def _load_curves(weights: Path, name: str) -> dict:
+    candidates = [weights.parent / f"{name}_run" / "results.csv",
+                  weights.parent / "results.csv",
+                  MULTI_ROOT / f"{name}_run" / "results.csv"]
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            with path.open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            if not rows:
+                continue
+            keys = [k.strip() for k in rows[0]]
+            train_cols = [k for k in keys if k.startswith("train/") and "loss" in k]
+            val_cols = [k for k in keys if k.startswith("val/") and "loss" in k]
+            metric = next((k for k in keys if k.startswith("metrics/mAP50-95")), None)
+            curves = {"train_loss": [], "val_loss": [], "val_metric": []}
+            for row in rows:
+                clean = {k.strip(): v for k, v in row.items()}
+                for key, target in ((train_cols, "train_loss"), (val_cols, "val_loss")):
+                    values = []
+                    for col in key:
+                        try:
+                            values.append(float(clean.get(col, 0)))
+                        except (TypeError, ValueError):
+                            pass
+                    curves[target].append(sum(values) if values else 0.0)
+                if metric:
+                    try:
+                        curves["val_metric"].append(float(clean.get(metric, 0)))
+                    except (TypeError, ValueError):
+                        pass
+            return curves
+        except (OSError, ValueError):
+            continue
+    return {}
+
+
+def _dataset_fingerprint(dataset: Path, splits) -> dict:
+    entries = []
+    for split in splits:
+        for image in _image_paths(dataset, split):
+            label = _label_path(dataset, split, image)
+            digest = hashlib.sha256(label.read_bytes()).hexdigest() if label.is_file() else ""
+            entries.append([f"images/{split}/{image.name}", digest])
+    entries.sort()
+    payload = json.dumps(entries, separators=(",", ":"), ensure_ascii=True)
+    return {"digest": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
+            "files": len(entries)}
+
+
+def _plain_problem(found: float, labelled: float, min_acc: float) -> tuple[str, str]:
+    if found < 0.5 and labelled >= min_acc:
+        return "BOX", "It misses the spot, but names it right when it finds it (box problem)."
+    if found >= min_acc and labelled < min_acc:
+        return "LABEL", "It finds the spot, but often picks the wrong value (label problem)."
+    if found < min_acc and labelled < min_acc:
+        return "NOT ENOUGH DATA", "Both spotting and naming are weak (more varied photos / clearer rules)."
+    return "OK", "Both checks are on target; more varied photos keep it safe."
+
+
+def _verdict_for(gap, heldout: dict, train: dict | None) -> tuple[str, str, str, list[str]]:
+    held_map = float(heldout.get("map50", 0.0) or 0.0)
+    train_map = float((train or {}).get("map50", held_map) or held_map)
+    if gap is not None and gap > 0.15:
+        return ("OVERFITTING", "It memorized the practice photos too well",
+                "It scored much higher on the practice photos than on new ones.",
+                ["Use more varied photos or train for fewer rounds - it memorized the practice photos."])
+    if train_map < 0.40 and held_map < 0.40:
+        return ("UNDERFITTING", "It has not learned the parts yet",
+                "Scores are low on both practice and new photos.",
+                ["Train longer (or use a bigger model) - both practice and new photos are weak."])
+    return ("GOOD FIT", "It learned the parts without memorising practice photos",
+            "New-photo scores are close to the practice scores.", [])
+
+
+def _run_one(weights, *, splits, conf: float, imgsz, device, min_acc: float,
+             images: bool, data_dir=None, meta=None, tag=None) -> tuple[dict, dict]:
+    ctx = _context(weights, name=tag, meta=meta, imgsz=imgsz)
+    pi = _sibling("predict_image")
+    model = _load_yolo(ctx["weights"])
+    ctx["model"] = model
+    # A <version>.categories.json written by training is the AUTHORITATIVE
+    # record of what this model learned; model.names / meta.json / tasks.yaml
+    # are the fallback.  ctx["names"] always stays the model's own id->name
+    # map so label ids are decoded correctly even if data.yaml differs.
+    class_source = "meta.json / config.json / tasks.yaml"
+    model_names = getattr(model, "names", None)
+    if model_names:
+        if isinstance(model_names, dict):
+            ctx["names"] = [str(model_names[k]) for k in sorted(
+                model_names, key=lambda x: int(x) if str(x).isdigit() else str(x))]
+        elif isinstance(model_names, (list, tuple)):
+            ctx["names"] = [str(n) for n in model_names]
+        class_source = "model.names"
+    config, config_warning = _load_categories_config(ctx["weights"], ctx["name"])
+    trained_heads = None
+    config_info = {}
+    if config:
+        active_names = [str(c) for c in config["classes"]]
+        if not model_names:
+            ctx["names"] = list(active_names)
+        class_source = f"categories.json ({Path(str(ctx['weights'])).stem})"
+        trained_heads = config.get("trained_heads")
+        config_info = {"model": config.get("model"),
+                       "base": config.get("base"), "added": config.get("added")}
+    schema = pi._head_schema()
+    dataset_names = _yaml_names(_read_yaml(ctx["dataset"] / "data.yaml"))
+    active_names = config["classes"] if config else ctx["names"]
+    active = _active_class_info(active_names, pi, schema, class_source, dataset_names,
+                                trained_heads=trained_heads)
+    active.update(config_info)
+    ctx["active_classes"] = active
+    evaluations = {split: _evaluate_split(ctx, split, conf, device, pi, schema, data_dir)
+                   for split in splits}
+    heldout_split = "test" if "test" in evaluations else splits[-1]
+    train_split = "train" if "train" in evaluations else None
+    held = evaluations[heldout_split]
+    train_det = evaluations.get("train", {}).get("detection") if train_split else None
+    gap = (round(float(train_det.get("map50", 0.0)) - float(held["detection"].get("map50", 0.0)), 6)
+           if train_det else None)
+    verdict, verdict_plain, plain_why, actions = _verdict_for(gap, held["detection"], train_det)
+
+    heads = sorted({head for ev in evaluations.values() for head in ev["per_head"]})
+    per_head = {}
+    label_by_head = defaultdict(lambda: {"support": 0, "tp": 0})
+    for row in held["label_only"].get("per_class", []):
+        head, _value = _head_value(row.get("class", ""), pi, schema)
+        # Use bag-of-labels hits/misses (one per photo and class), not raw box
+        # counts, so a duplicate of a correct label is not penalised here either.
+        hits = int(row.get("tp", 0) or 0)
+        misses = int(row.get("fn", 0) or 0)
+        label_by_head[head]["support"] += hits + misses
+        label_by_head[head]["tp"] += hits
+    for head in heads:
+        info = {}
+        for split in splits:
+            info[split] = evaluations[split]["per_head"].get(
+                head, {"n": 0, "found": 0, "right": 0, "found_frac": 0.0,
+                       "label_frac": 0.0, "e2e_frac": 0.0, "mean_iou": 0.0})
+        last = info.get(heldout_split, {})
+        first = info.get("train") if train_split else None
+        support_head = label_by_head[head]["support"]
+        info["label_only_accuracy_like"] = round(
+            label_by_head[head]["tp"] / support_head, 6) if support_head else 0.0
+        info["train_test_drop"] = round(float(first.get("e2e_frac", 0.0))
+                                        - float(last.get("e2e_frac", 0.0)), 6) \
+            if first else None
+        info["drop_warning"] = bool(info["train_test_drop"] is not None
+                                    and info["train_test_drop"] >= 0.15)
+        problem, why = _plain_problem(float(last.get("found_frac", 0.0)),
+                                      float(last.get("label_frac", 0.0)), min_acc)
+        info["problem"], info["why"] = problem, why
+        info["needs_attention"] = problem != "OK" or info["drop_warning"]
+        per_head[head] = info
+
+    n_total = sum(row["n"] for row in held["per_head"].values())
+    found_total = sum(row["found"] for row in held["per_head"].values())
+    right_total = sum(row["right"] for row in held["per_head"].values())
+    iou_total = sum(row["iou"] for row in held["per_head"].values())
+    overall_box_label = {"n": n_total, "found": found_total, "right": right_total,
+                         "found_frac": round(found_total / n_total, 6) if n_total else 0.0,
+                         "label_frac": round(right_total / found_total, 6) if found_total else 0.0,
+                         "e2e_frac": round(right_total / n_total, 6) if n_total else 0.0,
+                         "mean_iou": round(iou_total / found_total, 6) if found_total else 0.0}
+    attention = []
+    for head in sorted(heads, key=lambda h: per_head[h][heldout_split]["e2e_frac"]):
+        info = per_head[head]
+        if not info["needs_attention"]:
+            continue
+        row = info[heldout_split]
+        attention.append({"head": head, "e2e_pct": f"{row['e2e_frac']:.0%}",
+                          "label_only_pct": f"{info['label_only_accuracy_like']:.0%}",
+                          "problem": info["problem"], "why": info["why"]})
+    for item in attention[:3]:
+        if item["problem"] == "BOX":
+            actions.append(f"Recheck the boxes (and add clearer photos) for {item['head']} "
+                           "- the model is missing the spot, not the name.")
+        elif item["problem"] == "LABEL":
+            actions.append(f"Add more / better labelled examples for {item['head']} - "
+                           "extra epochs will not fix confusing names.")
+        elif item["problem"] == "NOT ENOUGH DATA":
+            actions.append(f"Collect more varied photos of {item['head']} - "
+                           "both spotting and naming are weak.")
+
+    try:
+        seen_text = pi.format_grouped_heads(pi.group_predictions(held["seen_inputs"])) \
+            if held["seen_inputs"] else "none"
+    except Exception:
+        seen_text = "none"
+    held_map = float(held["detection"].get("map50", 0.0) or 0.0)
+    train_map = float(train_det.get("map50", held_map) or held_map) if train_det else held_map
+    result = {
+        "task": ctx["name"], "mode": "detect", "weights": ctx["weights"].name,
+        "dataset": str(ctx["dataset"]), "split_used": heldout_split,
+        "split_requested": heldout_split, "classes": ctx["names"],
+        "active_classes": active,
+        "heldout": held["detection"], "per_class": held["detection"]["per_class"],
+        "consistency": held["consistency"], "ci95": _wilson(right_total, n_total),
+        "gap_train_minus_val": gap, "train_test_gap": gap,
+        "verdict": verdict, "reasons": [f"train mAP50 {train_map:.3f} minus new-photo "
+                                        f"mAP50 {held_map:.3f} = {gap:.3f}"]
+        if gap is not None else [], "advice": list(actions), "data_warnings": [],
+    }
+    if train_det is not None:
+        result["train"] = train_det
+    if "val" in evaluations:
+        result["val"] = evaluations["val"]["detection"]
+    split_data = {}
+    for split in splits:
+        ev = evaluations[split]
+        split_data[split] = {
+            "split": split, "detection": ev["detection"], "confusions": ev["confusions"],
+            "label_only": ev["label_only"], "consistency": ev["consistency"],
+            "per_head_stats": {h: {"n": r["n"], "found": r["found"],
+                                   "iou": r["iou"], "right": r["right"]}
+                               for h, r in ev["per_head"].items()},
+        }
+    warnings = ["No sidecar attributes found; consistency is reported as n/a (0)."]
+    if config_warning:
+        warnings.append(config_warning)
+    if not held["det_records"]:
+        warnings.append(f"No images found in split '{heldout_split}'.")
+    diagnosis = {
+        "version": ctx["name"], "weights": ctx["weights"].name,
+        "dataset": str(ctx["dataset"]), "conf": conf, "splits": list(splits),
+        "imgsz": ctx["imgsz"], "heads": heads, "last_split": heldout_split,
+        "train_split": train_split, "min_head_accuracy": min_acc,
+        "gap_threshold": 0.15, "split_data": split_data, "per_head": per_head,
+        "verdict": verdict, "verdict_plain": verdict_plain, "plain_why": plain_why,
+        "reasons": result["reasons"], "technical_advice": list(actions),
+        "gap": gap, "overall_label_score": held["label_only"]["overall"]["overall_label_score"],
+        "overall_box_label": overall_box_label, "needs_attention": attention,
+        "seen_text": seen_text, "actions": actions, "warnings": list(warnings),
+        "active_classes": active,
+    }
+    entry = {"model": ctx["name"], "weights": str(ctx["weights"]), "splits": list(splits),
+             "status": "ok", "warnings": warnings, "result": result,
+             "diagnosis": diagnosis, "label_only": held["label_only"],
+             "split_data": split_data, "active_classes": active,
+             "dataset_fingerprint": _dataset_fingerprint(ctx["dataset"], splits)}
+    viz = {"det_records": held["det_records"], "dataset": ctx["dataset"],
+           "split": heldout_split, "curves": _load_curves(ctx["weights"], ctx["name"])}
+    return entry, viz
+
+
+def _resolve_model_paths(args, select) -> list[Path]:
+    found = select.find_all_weights()
+    paths = []
+    if getattr(args, "weights", None):
+        paths += [Path(value) for value in args.weights]
+    for value in getattr(args, "models", []) or []:
+        path = Path(value)
+        if path.is_file():
+            paths.append(path)
+            continue
+        matches = [w for w in found if select.task_name(w) == value
+                   or w.stem == value or w.name == value
+                   or f"{value}.pt" == w.name]
+        if not matches:
+            guess = MULTI_ROOT / f"{value}.pt"
+            matches = [guess] if guess.is_file() else []
+        if matches:
+            paths.append(matches[0])
+        else:
+            print(f"Warning: model '{value}' not found.")
+    if getattr(args, "all", False):
+        paths = found
+    if not paths and not args.cli:
+        paths = select.pick_models(found, title="Select models to test") or []
+    elif not paths:
+        paths = found
+    unique = []
+    for path in paths:
+        if path not in unique:
+            unique.append(path)
+    return unique
+
+
+def run_models(weights_list, *, splits, conf=0.25, imgsz=None, device=None,
+               min_acc=0.70, images=True, data_dir=None, meta=None,
+               holdout=None) -> tuple[dict, dict]:
+    """Evaluate every model; one failure is recorded, never fatal to the others."""
+    entries, failures, viz = [], [], {}
+    try:
+        select = _sibling("select_models")
+    except Exception:
+        select = None
+
+    def model_name(path):
+        try:
+            return select.task_name(Path(path)) if select else Path(path).stem
+        except Exception:
+            return Path(path).stem
+
+    for weights in weights_list:
+        name = model_name(weights)
+        try:
+            if not Path(weights).is_file():
+                raise FileNotFoundError(f"weights not found: {weights}")
+            entry, view = _run_one(weights, splits=splits, conf=conf, imgsz=imgsz,
+                                   device=device, min_acc=min_acc, images=images,
+                                   data_dir=data_dir, meta=meta)
+            entries.append(entry)
+            viz[entry["model"]] = view
+        except Exception as exc:
+            message = " ".join(str(exc).split())[:300]
+            failures.append({"model": name, "stage": "evaluate", "error": message})
+            entries.append({"model": name, "status": "failed", "error": message,
+                            "warnings": []})
+            print(f"  ! {name} failed: {message}")
+    if not holdout:
+        holdout = "test" if "test" in splits else splits[-1] if splits else "test"
+    payload = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "conf": conf, "imgsz": imgsz, "splits": list(splits), "heldout": holdout,
+        "min_head_accuracy": min_acc, "gap_threshold": 0.15,
+        "models": entries, "failures": failures, "notes": [],
+        "active_class_note": _active_diff_note(entries),
+        "help": _read_json(HELP_PATH), "formulas": FORMULAS,
+        "report_md": "report.md", "chart": "compare/kpi_compare.png",
+    }
+    return payload, viz
+
+
+def format_markdown(payload: dict) -> str:
+    """Markdown formatter used by save_run_folders() (report.md)."""
+    payload = payload or {}
+    models = payload.get("models") or []
+    failures = payload.get("failures") or []
+    try:
+        min_acc = float(payload.get("min_head_accuracy", 0.70) or 0.70)
+    except (TypeError, ValueError):
+        min_acc = 0.70
+    try:
+        gap_warn = float(payload.get("gap_threshold", 0.15) or 0.15)
+    except (TypeError, ValueError):
+        gap_warn = 0.15
+    lines = [
+        "# Combined tester report - what happened and what to do", "",
+        f"Generated: {payload.get('generated_at', 'n/a')}",
+        "Models: " + (", ".join(str(e.get("model", "?")) for e in models) or "none"),
+        f"Splits: {', '.join(payload.get('splits') or [])}   |   "
+        f"confidence: {payload.get('conf', 'n/a')}   |   "
+        f"min head accuracy: {min_acc:.0%}   |   "
+        f"gap warning: {gap_warn:.0%}", "",
+        "## Tested parts (each model's own classes)", "",
+    ]
+    for entry in models:
+        if entry.get("status") == "failed":
+            continue
+        active = entry.get("active_classes") or {}
+        if active:
+            lines += [
+                f"- **{entry.get('model', '?')}:** "
+                f"{active.get('tested_only') or active.get('summary', '')}",
+                f"  - {active.get('summary', '')}",
+                f"  - Active classes ({len(active.get('names') or [])}): "
+                f"{', '.join(active.get('names') or []) or 'none'} "
+                f"(source: {active.get('source', 'n/a')})",
+                f"  - Skipped classes (not known by this model): "
+                f"{active.get('skipped_count', 0)}",
+            ]
+            added = active.get("added")
+            if active.get("base") or added:
+                lines.append(f"  - Categories config: base={active.get('base') or 'fresh'}, "
+                             f"added={', '.join(str(a) for a in added) if isinstance(added, (list, tuple)) and added else 'none'}")
+        for warning in (entry.get("warnings") or []):
+            if "config" in str(warning).lower():
+                lines.append(f"- Warning: {warning}")
+    note = _active_diff_note(models) or str(payload.get("active_class_note") or "")
+    if note:
+        lines += ["", note]
+    lines += [
+        "", "Only filenames, class names, confidences and metrics appear below.", "",
+        FORMULA_MD,
+        "## 1. Plain summary (start here)", "",
+        "Scoring rule in plain words: a real label counts as right as soon as the model "
+        "names it at least once (any confidence) - duplicates of a correct label are not "
+        "penalised. A *different* value is reported as an extra, but extras never subtract "
+        "from the main accuracy score.", "",
+    ]
+    for entry in models:
+        if entry.get("status") == "failed":
+            lines += [f"### {entry.get('model', '?')}", "",
+                      f"- **Failed:** {entry.get('error', 'unknown error')}", ""]
+            continue
+        diag = entry.get("diagnosis") or {}
+        result = entry.get("result") or {}
+        held = result.get("heldout") or {}
+        label = (entry.get("label_only") or {}).get("overall") or {}
+        lines += [f"### {entry.get('model', '?')}", "",
+                  f"- **Verdict:** {diag.get('verdict_plain', result.get('verdict', 'n/a'))}"
+                  f" - {diag.get('plain_why', '')} "
+                  f"(technical: `{diag.get('verdict', result.get('verdict', 'n/a'))}`).",
+                  f"- **Overall:** {held.get('map50', 0):.0%} mAP50 on new photos; "
+                  f"{label.get('overall_label_score', 0):.0%} of names right without boxes; "
+                  f"{(diag.get('overall_box_label') or {}).get('e2e_frac', 0):.0%} "
+                  "of parts both found and named.",
+                  f"- Label details (names only): {label.get('tp', 0)} right, "
+                  f"{label.get('fn', 0)} missed, {label.get('fp', 0)} extra - "
+                  "extras are listed but do not lower the score.", ""]
+        attention = diag.get("needs_attention") or []
+        if attention:
+            lines.append("- Heads needing work:")
+            for item in attention:
+                lines.append(f"    - {item.get('head', '?')}: {item.get('e2e_pct', 'n/a')} e2e "
+                             f"(label-only {item.get('label_only_pct', 'n/a')}) - "
+                             f"{item.get('problem', '?')}. {item.get('why', '')}")
+        lines.append("- What to do next:")
+        for action in diag.get("actions") or []:
+            lines.append(f"    - {action}")
+        lines.append("")
+    lines += ["## 2. Score table", "",
+              "| Model | Split | mAP50 | mAP50-95 | Precision | Recall | F1 | Consistency | Verdict |",
+              "|---|---|---:|---:|---:|---:|---:|---:|---|"]
+    for entry in models:
+        result = entry.get("result") or {}
+        held = result.get("heldout") or {}
+        cons = (result.get("consistency") or {}).get("agreement", 0) or 0
+        lines.append(
+            f"| {entry.get('model', '?')} | {result.get('split_used', '?')} | "
+            + " | ".join(f"{float(held.get(k, 0) or 0):.1%}" for k in
+                         ("map50", "map50_95", "precision", "recall", "f1"))
+            + f" | {float(cons):.1%} | {(entry.get('diagnosis') or {}).get('verdict', 'n/a')} |")
+    lines += ["", "## 3. Per-head box vs label (held-out split)", "",
+              "found% = same-head box with IoU >= 0.5; label% = right value when found; "
+              "e2e% = right value out of every true part.", "",
+              "| Model | Head | n | found% | label% | e2e% | drop | problem |",
+              "|---|---|---:|---:|---:|---:|---:|---|"]
+    for entry in models:
+        diag = entry.get("diagnosis") or {}
+        for head in diag.get("heads") or []:
+            info = (diag.get("per_head") or {}).get(head) or {}
+            row = info.get(diag.get("last_split", "test"), {}) if isinstance(
+                info.get(diag.get("last_split", "test")), dict) else {}
+            drop = info.get("train_test_drop")
+            lines.append(f"| {entry.get('model', '?')} | {head} | {row.get('n', 0)} | "
+                         f"{float(row.get('found_frac', 0) or 0):.0%} | "
+                         f"{float(row.get('label_frac', 0) or 0):.0%} | "
+                         f"{float(row.get('e2e_frac', 0) or 0):.0%} | "
+                         f"{('n/a' if drop is None else f'{float(drop):+.0%}')} | "
+                         f"{info.get('problem', 'OK')} |")
+    if failures:
+        lines += ["", "## 4. Failures", ""]
+        for failure in failures:
+            lines.append(f"- {failure.get('model', '?')} ({failure.get('stage', '?')}): "
+                         f"{failure.get('error', '?')}")
+    return "\n".join(lines)
+
+
+def evaluate_for_training(weights: Path, out: Path, *, tag: str | None = None,
+                          data_dir: Path | None = None, meta: dict | None = None,
+                          device: str | None = None, split: str = "test") -> dict:
+    """Compact, popup-free bridge used by train.py before and after training.
+
+    Uses the dataset that was just built (the metadata/dataset under ``out``),
+    never prompts, and returns the keys train.py's summary popups expect.
+    """
+    weights = Path(weights)
+    out = Path(out)
+    name = tag or weights.stem
+    splits = ["train"] if split == "train" else ["train", split]
+    try:
+        payload, _viz = run_models(
+            [weights], splits=splits, conf=0.25, imgsz=None, device=device,
+            min_acc=0.70, images=False, data_dir=data_dir, meta=meta,
+            holdout=split,
+        )
+        entry = payload["models"][0]
+        if entry.get("status") != "ok":
+            raise RuntimeError(entry.get("error", "evaluation failed"))
+        result = entry["result"]
+        diag = entry["diagnosis"]
+        held = result.get("heldout") or {}
+        train = result.get("train") or {}
+        meta = meta if isinstance(meta, dict) and meta else entry.get("dataset_fingerprint", {})
+        fingerprint = meta.get("fingerprint") if isinstance(meta, dict) else None
+        fp = fingerprint or entry.get("dataset_fingerprint") or {}
+        return {
+            "map50": held.get("map50"), "map50_95": held.get("map50_95"),
+            "precision": held.get("precision"), "recall": held.get("recall"),
+            "f1": held.get("f1"),
+            "consistency": (result.get("consistency") or {}).get("agreement", 0.0),
+            "verdict": diag.get("verdict", result.get("verdict", "n/a")),
+            "overfit_verdict": diag.get("verdict", result.get("verdict", "n/a")),
+            "verdict_plain": diag.get("verdict_plain", ""),
+            "plain_why": diag.get("plain_why", ""),
+            "gap_train_minus_val": result.get("gap_train_minus_val"),
+            "split": split, "train": train, "val": result.get("val") or train,
+            "reasons": result.get("reasons") or [],
+            "actions": diag.get("actions") or [],
+            "dataset": result.get("dataset"),
+            "dataset_fingerprint": fp, "fingerprint": fp,
+            "heads": list((entry.get("diagnosis") or {}).get("heads") or []),
+            "active_classes": (entry.get("active_classes") or {}).get("names") or [],
+            "active_summary": (entry.get("active_classes") or {}).get("summary", ""),
+            "source": "tester.evaluate_for_training",
+        }
+    except Exception as exc:
+        message = " ".join(str(exc).split())[:300]
+        return {
+            "map50": None, "map50_95": None, "precision": None, "recall": None,
+            "f1": None, "consistency": 0.0, "verdict": "n/a",
+            "overfit_verdict": "n/a", "split": split, "note": f"Evaluation unavailable: {message}",
+            "reasons": [], "source": "tester.evaluate_for_training",
+        }
+
+
+def _load_min_head_acc(override=None) -> float:
+    if override is not None:
+        try:
+            value = float(override)
+            if 0.0 < value <= 1.0:
+                return value
+        except (TypeError, ValueError):
+            pass
+    cfg = _read_json(CONFIG_PATH)
+    try:
+        value = float(cfg.get("min_head_accuracy", 0.70))
+        return value if 0.0 < value <= 1.0 else 0.70
+    except (TypeError, ValueError):
+        return 0.70
+
+
+def _show_startup_explainer() -> None:
+    """Short plain-language explanation before a GUI tester run."""
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+    except Exception:
+        return
+    help_data = _read_json(HELP_PATH)
+    text = "\n".join(str(line) for line in help_data.get("intro", [])) or (
+        "The tester checks finding the spot, naming it right, and practice vs new photos.")
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        messagebox.showinfo(str(help_data.get("title", "What the tester does")), text)
+    finally:
+        root.destroy()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Test trained YOLO models: boxes, labels, overfitting and plain-language reports.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("models", nargs="*", help="model names (model_v1, multi, neck_type, ...)")
+    parser.add_argument("--weights", nargs="+", default=None, help="explicit .pt weight files")
+    parser.add_argument("--all", action="store_true", help="test every trained model")
+    parser.add_argument("--cli", "--yes", action="store_true", dest="cli",
+                        help="headless: no popups, use all weights when none are named")
+    parser.add_argument("--no-popup", action="store_true", help="skip the result window")
+    parser.add_argument("--splits", default="train,val,test",
+                        help="comma-separated splits to evaluate")
+    parser.add_argument("--conf", type=float, default=0.25, help="prediction confidence")
+    parser.add_argument("--imgsz", type=int, default=None, help="inference size (default: metadata)")
+    parser.add_argument("--device", default=None, help="0, cpu, mps ... (blank = auto)")
+    parser.add_argument("--min-head-acc", type=float, default=None,
+                        help="target per-head accuracy, e.g. 0.75")
+    parser.add_argument("--out", default=str(DEFAULT_OUT), help="output folder for reports")
+    parser.add_argument("--no-images", action="store_true", help="skip example photos")
+    parser.add_argument("--graphs-from", metavar="FOLDER", default=None,
+                        help="regenerate graphs from an existing run folder's data/*.csv and exit")
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.graphs_from:
+        made = graphs_from_csv(Path(args.graphs_from), _load_min_head_acc(args.min_head_acc))
+        print(f"Done: {len(made)} graph(s) in {Path(args.graphs_from) / 'graphs'}")
+        return 0
+    min_acc = _load_min_head_acc(args.min_head_acc)
+    splits = [s.strip() for s in str(args.splits).split(",") if s.strip()] or list(ALL_SPLITS)
+    if not args.cli:
+        _show_startup_explainer()
+    try:
+        select = _sibling("select_models")
+    except Exception as exc:
+        print(f"Could not load select_models.py: {exc}")
+        return 1
+    paths = _resolve_model_paths(args, select)
+    if not paths:
+        print("No models selected (nothing to test).")
+        return 1
+    print(f"Testing {len(paths)} model(s) on {', '.join(splits)} ...")
+    payload, viz = run_models(paths, splits=splits, conf=args.conf, imgsz=args.imgsz,
+                              device=args.device, min_acc=min_acc,
+                              images=not args.no_images)
+    out = Path(args.out).resolve()
+    try:
+        folders, notes = save_run_folders(payload, viz, out, format_markdown, min_acc,
+                                          images=not args.no_images)
+    except Exception as exc:
+        notes = [f"run folders incomplete: {' '.join(str(exc).split())[:200]}"]
+        folders = {}
+        print(f"Warning: {notes[-1]}")
+    payload["notes"] = list(notes)
+    out.mkdir(parents=True, exist_ok=True)
+    report_md = out / "report.md"
+    report_md.write_text(format_markdown(payload), encoding="utf-8")
+    (out / "report.json").write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    compare = folders.get("__compare__")
+    if compare and (Path(compare) / "kpi_compare.png").is_file():
+        try:
+            (out / "score_compare.png").write_bytes(
+                (Path(compare) / "kpi_compare.png").read_bytes())
+            payload["chart"] = "score_compare.png"
+        except OSError:
+            pass
+    for entry in payload["models"]:
+        if entry.get("status") != "ok":
+            continue
+        result = entry.get("result") or {}
+        held = result.get("heldout") or {}
+        diag = entry.get("diagnosis") or {}
+        print(f"  {entry['model']}: mAP50={held.get('map50', 0):.1%} "
+              f"verdict={diag.get('verdict', result.get('verdict', 'n/a'))}")
+    for failure in payload["failures"]:
+        print(f"  ! {failure.get('model')}: {failure.get('error')}")
+    print(f"Report: {report_md}")
+    if not args.no_popup and not args.cli:
+        try:
+            pop = _popup_mod()
+            pop.show_result_window(payload, report_md, viz, images=not args.no_images,
+                                   open_report=pop.open_path, folders=folders)
+        except Exception as exc:
+            print(f"Result window unavailable: {exc}")
+    return 0
+
+
+if __name__ == "__main__":
+    main()
