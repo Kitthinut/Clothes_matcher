@@ -7,10 +7,12 @@ search/database
 predicts/
 train/runs/
 train/multi-models
+backup_json_before_pattern_expand
 search/snapshot_*.jpg
 *.pt
 *.onnx
 *.engine
+
 
 # python
 __pycache__/

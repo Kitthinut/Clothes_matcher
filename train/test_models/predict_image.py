@@ -92,6 +92,132 @@ def _head_schema() -> dict:
     return {"regions": regions, "parents": parents, "order": order}
 
 
+_GARMENT_RESOLVER = None
+
+
+def _search_garment_resolver():
+    """Import search.py's shared resolver once (never at --help time)."""
+    global _GARMENT_RESOLVER
+    if _GARMENT_RESOLVER is None:
+        resolver = False
+        try:
+            search_dir = ROOT.parent / "search"
+            if str(search_dir) not in sys.path:
+                sys.path.insert(0, str(search_dir))
+            from search import resolve_garment as shared  # type: ignore
+            resolver = shared
+        except Exception:
+            resolver = False
+        _GARMENT_RESOLVER = resolver
+    return _GARMENT_RESOLVER if callable(_GARMENT_RESOLVER) else None
+
+
+def resolve_garment(detection_or_name, sidecar=None, categories=None) -> str:
+    """top / bottom / unknown - same priority as search.resolve_garment.
+
+    Prefers the shared helper from search.py; the local fallback keeps this
+    module usable on its own (sidecar cls -> name prefix -> categories -> head
+    hints/schema). Nothing is invented: unknown stays unknown.
+    """
+    shared = _search_garment_resolver()
+    if shared is not None:
+        try:
+            result = shared(detection_or_name, sidecar=sidecar, categories=categories)
+            if result in ("top", "bottom", "unknown"):
+                return result
+        except Exception:
+            pass
+
+    def norm(value):
+        return str(value or "").strip().lower().replace("-", "_")
+
+    def from_sidecar(value):
+        if not value:
+            return None
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                found = from_sidecar(item)
+                if found:
+                    return found
+            return None
+        if not isinstance(value, dict):
+            return None
+        objects = value.get("objects")
+        if isinstance(objects, (list, tuple)):
+            for obj in objects:
+                found = from_sidecar(obj)
+                if found:
+                    return found
+        for key in ("cls", "class", "garment", "object", "region", "label", "name"):
+            text = norm(value.get(key))
+            if text in ("top", "bottom"):
+                return text
+            if text.startswith("top_"):
+                return "top"
+            if text.startswith("bottom_"):
+                return "bottom"
+        return None
+
+    found = from_sidecar(sidecar)
+    if found:
+        return found
+    if isinstance(detection_or_name, dict):
+        for key in ("garment", "object"):
+            found = norm(detection_or_name.get(key))
+            if found in ("top", "bottom"):
+                return found
+    name = detection_or_name if isinstance(detection_or_name, str) else ""
+    if isinstance(detection_or_name, dict):
+        for key in ("name", "raw", "cls", "label", "tag", "class"):
+            if detection_or_name.get(key):
+                name = detection_or_name[key]
+                break
+    text = norm(name)
+    if text in ("top", "bottom"):
+        return text
+    if text.startswith("top_"):
+        return "top"
+    if text.startswith("bottom_"):
+        return "bottom"
+
+    classes, heads = [], {}
+    if isinstance(categories, dict):
+        classes = list(categories.get("classes") or categories.get("names") or [])
+        heads = categories.get("trained_heads") or categories.get("heads") or {}
+    elif isinstance(categories, (list, tuple, set)):
+        classes = list(categories)
+    for entry in classes:
+        key = norm(entry)
+        if key in ("top", "bottom"):
+            return key
+        if key.startswith("top_") and (text == key or text.startswith(key + "_")):
+            return "top"
+        if key.startswith("bottom_") and (text == key or text.startswith(key + "_")):
+            return "bottom"
+    if isinstance(heads, dict):
+        for head, meta in heads.items():
+            key = norm(head)
+            owner = norm(meta.get("garment") or meta.get("object")) \
+                if isinstance(meta, dict) else ""
+            if owner not in ("top", "bottom"):
+                owner = "top" if key.startswith("top_") else \
+                    "bottom" if key.startswith("bottom_") else ""
+            if owner and (text == key or text.startswith(key + "_")):
+                return owner
+
+    schema = _head_schema()
+    task = detection_or_name.get("task") if isinstance(detection_or_name, dict) else None
+    hint = _TASK_HINTS.get(norm(task))
+    if hint and (text == norm(task) or text.startswith(norm(task) + "_")):
+        return hint[0]
+    for region, owners in schema["parents"].items():
+        if text == region or text.startswith(region + "_"):
+            if len(owners) == 1:
+                return next(iter(owners))
+            return "unknown"
+    return "unknown"
+
+
 def _as_confidence(value) -> float:
     """Confidence as 0..1 (also accepts a 0..100 percentage)."""
     try:
@@ -109,7 +235,7 @@ def _display_value(value: str) -> str:
 
 
 def _parse_head_class(name, garment=None, task=None, attribute=None,
-                      schema=None) -> tuple[str | None, str | None, str]:
+                      schema=None, categories=None) -> tuple[str | None, str | None, str]:
     """Split a dataset class name into (garment, head, value).
 
     Examples: neck_crew -> (top, neck, crew); sleeve_left_long ->
@@ -159,6 +285,12 @@ def _parse_head_class(name, garment=None, task=None, attribute=None,
         known = schema["parents"].get(head, set())
         if len(known) == 1:
             garment = next(iter(known))
+    if garment is None:
+        # Shared priority: sidecar -> prefix -> categories -> head hints/schema.
+        resolved = resolve_garment(
+            {"name": name, "task": task, "garment": garment}, categories=categories)
+        if resolved in ("top", "bottom"):
+            garment = resolved
     return garment, head, str(value or "").strip("_")
 
 
@@ -193,6 +325,7 @@ def group_predictions(predictions: list[dict]) -> dict[str, dict]:
             task=prediction.get("task"),
             attribute=prediction.get("attribute"),
             schema=schema,
+            categories=prediction.get("categories"),
         )
         confidence = _as_confidence(
             prediction.get("confidence", prediction.get("conf", prediction.get("accuracy", 0.0)))

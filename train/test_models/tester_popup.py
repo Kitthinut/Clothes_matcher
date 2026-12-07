@@ -37,6 +37,8 @@ _BAR_VALUE_DISPLAY = {
     "off_shoulder": "Off shoulders", "not_crew": "not crew",
 }
 
+LABEL_ONLY_NOTE = "LABEL-ONLY — box position was NOT checked"
+
 KPI_HELP = {
     "mAP50": "Overall score for finding AND naming parts. 100% = perfect.",
     "Precision": "When it says 'found one', how often it is right.",
@@ -100,13 +102,65 @@ def build_model_view(entry: dict) -> dict:
         min_acc = float(diag.get("min_head_accuracy", 0.70) or 0.70)
     except (TypeError, ValueError):
         min_acc = 0.70
-    last = diag.get("last_split") or "test"
+    last = labels.get("split_used") or diag.get("last_split") or "test"
     train_split = diag.get("train_split")
     overall_label = labels.get("overall") or {}
     box_label = diag.get("overall_box_label") or {}
     ci = result.get("ci95") or [0.0, 0.0]
     if not isinstance(ci, (list, tuple)) or len(ci) < 2:
         ci = [0.0, 0.0]
+
+    if entry.get("label_only_mode"):
+        # Label-only: show name scores only. No mAP, no found%, no IoU.
+        cons = labels.get("consistency") or {}
+        cards = [
+            ("Label score", overall_label.get("overall_label_score"),
+             "names right per photo; box ignored"),
+            ("Micro score", overall_label.get("micro_label_score"),
+             "all matched / all true labels"),
+            ("Precision", overall_label.get("precision"), "matched / (matched + extra)"),
+            ("Recall", overall_label.get("recall"), "matched / true labels"),
+            ("F1", overall_label.get("f1"), "balanced precision and recall"),
+            ("Consistency", cons.get("agreement"),
+             f"{cons.get('label_checked', 0)} labels checked"),
+        ]
+        head_rows = []
+        head_labels = diag.get("head_labels") or {}
+        for row in (labels.get("per_head") or []):
+            acc = _as_float(row.get("accuracy"))
+            raw_head = str(row.get("head") or "other")
+            head_rows.append({
+                "head": raw_head,
+                "label": str(head_labels.get(raw_head) or raw_head.replace("_", " ").title()),
+                "accuracy": acc, "support": row.get("support", 0),
+                "predicted_count": row.get("predicted_count", 0),
+                "tp": row.get("tp", 0), "fp": row.get("fp", 0),
+                "precision": _as_float(row.get("precision")),
+                "recall": _as_float(row.get("recall")),
+                "f1": _as_float(row.get("f1")),
+                "below": acc < min_acc,
+            })
+        head_rows.sort(key=lambda r: r["accuracy"])
+        warnings = entry.get("warnings") or []
+        if not isinstance(warnings, (list, tuple)):
+            warnings = [warnings]
+        actions = diag.get("actions") or []
+        if not isinstance(actions, (list, tuple)):
+            actions = [actions]
+        return {
+            "model": entry.get("model", "?"), "split": last, "min_acc": min_acc,
+            "label_only_mode": True, "label_head_rows": head_rows,
+            "verdict": diag.get("verdict", "LABEL ONLY"),
+            "verdict_plain": diag.get("verdict_plain", "Only the names were checked"),
+            "why": diag.get("plain_why", LABEL_ONLY_NOTE),
+            "cards": cards, "train_map": None, "new_map": None, "gap": None,
+            "heads": [], "actions": list(actions), "attention": [],
+            "seen": diag.get("seen_text", "none"),
+            "images": overall_label.get("images", 0),
+            "true_boxes": overall_label.get("true_labels", 0),
+            "found_boxes": overall_label.get("tp", 0),
+            "warnings": list(warnings)[:3],
+        }
 
     cards = [
         ("mAP50", held.get("map50"), None),
@@ -127,11 +181,14 @@ def build_model_view(entry: dict) -> dict:
         gap = None
 
     heads = []
+    head_labels = diag.get("head_labels") or {}
     for head in diag.get("heads") or []:
         info = (diag.get("per_head") or {}).get(head) or {}
         row = info.get(last, {}) if isinstance(info.get(last), dict) else {}
         heads.append({
-            "head": head, "n": row.get("n", 0),
+            "head": head,
+            "label": str(head_labels.get(head) or str(head).replace("_", " ").title()),
+            "n": row.get("n", 0),
             "found": row.get("found_frac", 0.0), "named": row.get("label_frac", 0.0),
             "both": row.get("e2e_frac", 0.0), "problem": info.get("problem", "OK"),
             "why": info.get("why", ""), "drop": info.get("train_test_drop"),
@@ -219,16 +276,28 @@ def render_example(image_path: Path, gts, preds, max_w: int = 300, *,
         return None
     draw = ImageDraw.Draw(img)
     w = max(2, img.width // 200)
+    pi = _predict_image()
+
+    def garment_of(name):
+        if pi is not None and hasattr(pi, "resolve_garment"):
+            try:
+                found = pi.resolve_garment(str(name))
+                if found in ("top", "bottom"):
+                    return found.title() + " "
+            except Exception:
+                pass
+        return ""
+
     if show_true:
         for name, box in gts:
             draw.rectangle(box, outline="#22a559", width=w)
             if true_text:
-                text = str(name).replace("_", " ").title()
+                text = garment_of(name) + str(name).replace("_", " ").title()
                 draw.text((box[0] + 2, box[1] + 1), text, fill="#167a43")
     if show_pred:
         for name, conf, box in preds[:25]:
             draw.rectangle(box, outline="#f08c00", width=w)
-            label = f"{name.rsplit('_', 1)[-1]} {conf:.0%}"
+            label = f"{garment_of(name)}{name.rsplit('_', 1)[-1]} {conf:.0%}"
             draw.text((box[0] + 2, box[1] + 1), label, fill="#f08c00")
     if grouped_text:
         lines = [str(line).strip() for line in str(grouped_text).splitlines()
@@ -333,12 +402,39 @@ def _score_from_record(gts, preds) -> float:
     return len(matched) / max(1, true_count) if true_count else 0.0
 
 
-def _grouped_from_preds(preds) -> str:
+def _grouped_from_preds(preds, entry=None) -> str:
+    """Grouped predictions with an explicit Top/Bottom prefix where known."""
     counts = Counter(str(pred[0]) for pred in (preds or []) if pred)
     if not counts:
         return ""
-    return "\n".join(f"{name.replace('_', ' ')} x{count}"
-                     for name, count in sorted(counts.items()))
+    pi = _predict_image()
+    active = _active_names(entry) or set()
+    categories = {"classes": sorted(active)} if active else None
+    lines = []
+    for name, count in sorted(counts.items()):
+        text = name.replace("_", " ")
+        garment = None
+        if pi is not None and hasattr(pi, "resolve_garment"):
+            try:
+                resolved = pi.resolve_garment(name, categories=categories)
+                if resolved in ("top", "bottom"):
+                    garment = resolved
+            except Exception:
+                pass
+        if garment:
+            parts = name.strip().lower().replace("-", "_").split("_")
+            if parts and parts[0] in ("top", "bottom"):
+                parts = parts[1:]
+            head = parts[0] if len(parts) > 1 else ""
+            value = "_".join(parts[1:]) if head else name
+            try:
+                head_label = str(pi._group_label(garment, head))
+            except Exception:
+                head_label = f"{garment.title()} {head.replace('_', ' ').title()}" if head \
+                    else garment.title()
+            text = f"{head_label}: {value.replace('_', ' ')}"
+        lines.append(f"{text} x{count}")
+    return "\n".join(lines)
 
 
 def _example_title(score: float) -> str:
@@ -392,8 +488,8 @@ def comparison_examples(entry: dict | None, viz: dict | None, k: int | None = No
             "true_counts": true_counts,
             "active_classes": entry.get("active_classes")
             or (sorted(active) if active else []),
-            "grouped": _grouped_from_preds(preds) if active
-            else (row.get("grouped") or _grouped_from_preds(preds)),
+            "grouped": _grouped_from_preds(preds, entry) if active
+            else (row.get("grouped") or _grouped_from_preds(preds, entry)),
         })
     out.sort(key=lambda ex: ex["score"], reverse=not worst_first)
     return out[:max(0, int(k))] if k is not None else out
@@ -420,6 +516,19 @@ def right_wrong_lines(ex: dict | None, limit: int = 10) -> list[str]:
         value = str(name).lower().replace("-", "_").rsplit("_", 1)[-1].replace("_", " ")
         return value in allowed_values
 
+    def label_words(name):
+        text = _label_words(name)
+        pi = _predict_image()
+        if pi is not None and hasattr(pi, "resolve_garment"):
+            try:
+                found = pi.resolve_garment(
+                    name, categories={"classes": sorted(active)} if active else None)
+                if found in ("top", "bottom"):
+                    return f"{found.title()} {text}"
+            except Exception:
+                pass
+        return text
+
     matched = _filter_counts(ex.get("matched_counts"), active)
     extra = _filter_counts(ex.get("extra_counts"), active)
     missed = _filter_counts(ex.get("missed_counts"), active)
@@ -437,15 +546,15 @@ def right_wrong_lines(ex: dict | None, limit: int = 10) -> list[str]:
     lines = []
     for name in sorted(conf, key=lambda n: -conf[n]):
         if name in matched:
-            lines.append(f"{_label_words(name)} {conf[name]:.0%} ✓ right")
+            lines.append(f"{label_words(name)} {conf[name]:.0%} ✓ right")
         elif name in extra:
-            lines.append(f"{_label_words(name)} {conf[name]:.0%} ✗ extra/wrong")
+            lines.append(f"{label_words(name)} {conf[name]:.0%} ✗ extra/wrong")
         if len(lines) >= limit:
             return lines
     for name in missed:
         if not value_ok(name):
             continue
-        lines.append(f"{_label_words(name)} ✗ missed")
+        lines.append(f"{label_words(name)} ✗ missed")
         if len(lines) >= limit:
             break
     return lines
@@ -544,6 +653,7 @@ def build_bars(entry: dict | None) -> tuple[list[dict], list[dict]]:
     hv = _active_head_values(entry)
     allowed_heads, allowed_values = hv if hv else (None, None)
     pi = _predict_image()
+    categories = {"classes": sorted(active)} if active else None
 
     # ---- human labels: true_counts (or the gts names), active parts only ----
     counts: dict[str, int] = {}
@@ -573,6 +683,13 @@ def build_bars(entry: dict | None) -> tuple[list[dict], list[dict]]:
         if pi is not None:
             try:
                 garment, raw_head, raw_value = pi._parse_head_class(name)
+                if garment not in ("top", "bottom") and hasattr(pi, "resolve_garment"):
+                    try:
+                        resolved = pi.resolve_garment(name, categories=categories)
+                        if resolved in ("top", "bottom"):
+                            garment = resolved
+                    except Exception:
+                        pass
                 head = str(pi._group_label(garment, raw_head))
                 display = str(pi._display_value(raw_value) or raw_value or name)
             except Exception:
@@ -707,6 +824,10 @@ def build_results_window(tk, ttk, parent, entry, viz=None, examples=None, keep=N
              text="Left = labelled picture (green = true). "
                   "Right = what the model drew (orange = its guess + confidence).").pack(
         anchor="w", padx=12)
+    if entry.get("label_only_mode"):
+        tk.Label(win, bg=BG, fg=WEAK, font=("Segoe UI", 9, "bold"),
+                 text=LABEL_ONLY_NOTE + " Boxes are only for looking - they were not scored."
+                 ).pack(anchor="w", padx=12)
 
     nav = tk.Frame(win, bg=BG)
     nav.pack(fill="x", padx=12, pady=6)
@@ -912,9 +1033,17 @@ def _model_page(tk, ttk, parent, view, examples, dataset, keep, graph_paths=()):
              font=("Segoe UI", 15, "bold")).pack(anchor="w")
     tk.Label(banner, text=view["why"], bg=colour, fg="white", wraplength=840,
              justify="left", font=("Segoe UI", 10)).pack(anchor="w")
-    tk.Label(body, bg=BG, fg=GREY, font=("Segoe UI", 9), text=(
-        f"Tested on {view['images']} '{view['split']}' photos, {view['true_boxes']} true parts "
-        f"({view['found_boxes']} were found). Technical verdict: {view['verdict']}")).pack(anchor="w")
+    if view.get("label_only_mode"):
+        tk.Label(body, bg=BG, fg=WEAK, font=("Segoe UI", 10, "bold"),
+                 text=LABEL_ONLY_NOTE).pack(anchor="w", pady=(6, 0))
+        tk.Label(body, bg=BG, fg=GREY, font=("Segoe UI", 9), text=(
+            f"Checked {view['images']} '{view['split']}' photos, "
+            f"{view['true_boxes']} true labels ({view['found_boxes']} named right). "
+            "Only names were scored.")).pack(anchor="w")
+    else:
+        tk.Label(body, bg=BG, fg=GREY, font=("Segoe UI", 9), text=(
+            f"Tested on {view['images']} '{view['split']}' photos, {view['true_boxes']} true parts "
+            f"({view['found_boxes']} were found). Technical verdict: {view['verdict']}")).pack(anchor="w")
 
     # 2. score cards
     _section(tk, ttk, body, "Scores on new photos", "Higher is better. Colour shows how it compares with your target.")
@@ -928,46 +1057,70 @@ def _model_page(tk, ttk, parent, view, examples, dataset, keep, graph_paths=()):
         tk.Label(card, text=name, bg=CARD, fg=GREY, font=("Segoe UI", 9, "bold")).pack(anchor="w")
         tk.Label(card, text=pct(value), bg=CARD, fg=col, font=("Segoe UI", 22, "bold")).pack(anchor="w")
         tk.Label(card, text=word, bg=CARD, fg=col, font=("Segoe UI", 9, "bold")).pack(anchor="w")
-        tk.Label(card, text=KPI_HELP[name], bg=CARD, fg=GREY, wraplength=240, justify="left",
-                 font=("Segoe UI", 9)).pack(anchor="w")
+        tk.Label(card, text=KPI_HELP.get(name, ""), bg=CARD, fg=GREY, wraplength=240,
+                 justify="left", font=("Segoe UI", 9)).pack(anchor="w")
         if extra:
             tk.Label(card, text=extra, bg=CARD, fg=GREY, font=("Segoe UI", 8)).pack(anchor="w")
 
-    # 3. practice vs new
-    if view["train_map"] is not None and view["gap"] is not None:
-        _section(tk, ttk, body, "Practice photos vs new photos",
-                 "If the new-photo bar is much shorter, the model memorised its practice photos.")
-        box = tk.Frame(body, bg=BG)
-        box.pack(fill="x")
-        for r, (label, val, col) in enumerate((("Practice (train)", view["train_map"], "#4c78a8"),
-                                                ("New photos", view["new_map"], rate(view["new_map"], view["min_acc"])[1]))):
-            tk.Label(box, text=label, bg=BG, width=18, anchor="w").grid(row=r, column=0, pady=2)
-            _bar(tk, box, val, view["min_acc"], col, width=420).grid(row=r, column=1, pady=2)
-        gap = float(view["gap"])
-        tk.Label(box, bg=BG, fg=WEAK if gap > 0.15 else GOOD, font=("Segoe UI", 10, "bold"),
-                 text=f"Gap: {gap * 100:+.0f} points ({'too big' if gap > 0.15 else 'acceptable'}; warning above 15)").grid(
-            row=2, column=1, sticky="w", pady=(2, 0))
+    if view.get("label_only_mode"):
+        # Label-only: one bar per head - the share of photos whose NAME was right.
+        _section(tk, ttk, body, "Each part of the garment (weakest first)",
+                 f"Only the name counts. Dashed line = your {view['min_acc']:.0%} target; "
+                 "where the box was does not matter here.")
+        table = tk.Frame(body, bg=CARD, highlightbackground=LINE, highlightthickness=1, padx=8, pady=6)
+        table.pack(fill="x")
+        for c, text in enumerate(("Part", "Names right", "Photos", "Predicted", "Right / Total")):
+            tk.Label(table, text=text, bg=CARD, fg=GREY,
+                     font=("Segoe UI", 9, "bold")).grid(row=0, column=c, padx=6, sticky="w")
+        for r, row in enumerate(view["label_head_rows"], start=1):
+            tk.Label(table, text=row.get("label") or row["head"].replace("_", " "), bg=CARD,
+                     anchor="w", width=16,
+                     font=("Segoe UI", 10, "bold")).grid(row=r, column=0, padx=6, pady=3, sticky="w")
+            _bar(tk, table, row["accuracy"], view["min_acc"],
+                 rate(row["accuracy"], view["min_acc"])[1]).grid(row=r, column=1, padx=6, pady=3)
+            tk.Label(table, text=str(row["support"]), bg=CARD, fg=GREY).grid(row=r, column=2, padx=6)
+            tk.Label(table, text=str(row["predicted_count"]), bg=CARD, fg=GREY).grid(row=r, column=3, padx=6)
+            mark = "below target" if row["below"] else "on target"
+            tk.Label(table, text=f"{row['tp']}/{row['support']} - {mark}", bg=CARD,
+                     fg=WEAK if row["below"] else GOOD, font=("Segoe UI", 9, "bold")).grid(
+                row=r, column=4, padx=6, sticky="w")
+    else:
+        # 3. practice vs new
+        if view["train_map"] is not None and view["gap"] is not None:
+            _section(tk, ttk, body, "Practice photos vs new photos",
+                     "If the new-photo bar is much shorter, the model memorised its practice photos.")
+            box = tk.Frame(body, bg=BG)
+            box.pack(fill="x")
+            for r, (label, val, col) in enumerate((("Practice (train)", view["train_map"], "#4c78a8"),
+                                                    ("New photos", view["new_map"], rate(view["new_map"], view["min_acc"])[1]))):
+                tk.Label(box, text=label, bg=BG, width=18, anchor="w").grid(row=r, column=0, pady=2)
+                _bar(tk, box, val, view["min_acc"], col, width=420).grid(row=r, column=1, pady=2)
+            gap = float(view["gap"])
+            tk.Label(box, bg=BG, fg=WEAK if gap > 0.15 else GOOD, font=("Segoe UI", 10, "bold"),
+                     text=f"Gap: {gap * 100:+.0f} points ({'too big' if gap > 0.15 else 'acceptable'}; warning above 15)").grid(
+                row=2, column=1, sticky="w", pady=(2, 0))
 
-    # 4. per-head bars
-    _section(tk, ttk, body, "Each part of the garment (weakest first)",
-             f"Dashed line = your {view['min_acc']:.0%} target. 'Both right' is the one that matters most.")
-    table = tk.Frame(body, bg=CARD, highlightbackground=LINE, highlightthickness=1, padx=8, pady=6)
-    table.pack(fill="x")
-    for c, text in enumerate(("Part", "Found the spot", "Named it right", "Both right", "Photos", "Problem")):
-        tk.Label(table, text=text, bg=CARD, fg=GREY, font=("Segoe UI", 9, "bold")).grid(row=0, column=c, padx=6, sticky="w")
-    problem_col = {"OK": GOOD, "BOX": WEAK, "LABEL": OKAY, "NOT ENOUGH DATA": WEAK}
-    for r, h in enumerate(view["heads"], start=1):
-        tk.Label(table, text=h["head"].replace("_", " "), bg=CARD, anchor="w", width=16,
-                 font=("Segoe UI", 10, "bold")).grid(row=r, column=0, padx=6, pady=3, sticky="w")
-        for c, key in enumerate(("found", "named", "both"), start=1):
-            _bar(tk, table, h[key], view["min_acc"], rate(h[key], view["min_acc"])[1]).grid(row=r, column=c, padx=6, pady=3)
-        tk.Label(table, text=str(h["n"]), bg=CARD, fg=GREY).grid(row=r, column=4, padx=6)
-        tk.Label(table, text=h["problem"].title(), bg=CARD, fg=problem_col.get(h["problem"], GREY),
-                 font=("Segoe UI", 9, "bold")).grid(row=r, column=5, padx=6, sticky="w")
-    for h in view["heads"]:
-        if h["attention"] and h["why"]:
-            tk.Label(body, bg=BG, fg=GREY, wraplength=860, justify="left", anchor="w",
-                     text=f"- {h['head'].replace('_', ' ')}: {h['why']}").pack(anchor="w")
+        # 4. per-head bars
+        _section(tk, ttk, body, "Each part of the garment (weakest first)",
+                 f"Dashed line = your {view['min_acc']:.0%} target. 'Both right' is the one that matters most.")
+        table = tk.Frame(body, bg=CARD, highlightbackground=LINE, highlightthickness=1, padx=8, pady=6)
+        table.pack(fill="x")
+        for c, text in enumerate(("Part", "Found the spot", "Named it right", "Both right", "Photos", "Problem")):
+            tk.Label(table, text=text, bg=CARD, fg=GREY, font=("Segoe UI", 9, "bold")).grid(row=0, column=c, padx=6, sticky="w")
+        problem_col = {"OK": GOOD, "BOX": WEAK, "LABEL": OKAY, "NOT ENOUGH DATA": WEAK}
+        for r, h in enumerate(view["heads"], start=1):
+            tk.Label(table, text=h.get("label") or h["head"].replace("_", " "), bg=CARD,
+                     anchor="w", width=16,
+                     font=("Segoe UI", 10, "bold")).grid(row=r, column=0, padx=6, pady=3, sticky="w")
+            for c, key in enumerate(("found", "named", "both"), start=1):
+                _bar(tk, table, h[key], view["min_acc"], rate(h[key], view["min_acc"])[1]).grid(row=r, column=c, padx=6, pady=3)
+            tk.Label(table, text=str(h["n"]), bg=CARD, fg=GREY).grid(row=r, column=4, padx=6)
+            tk.Label(table, text=h["problem"].title(), bg=CARD, fg=problem_col.get(h["problem"], GREY),
+                     font=("Segoe UI", 9, "bold")).grid(row=r, column=5, padx=6, sticky="w")
+        for h in view["heads"]:
+            if h["attention"] and h["why"]:
+                tk.Label(body, bg=BG, fg=GREY, wraplength=860, justify="left", anchor="w",
+                         text=f"- {h['head'].replace('_', ' ')}: {h['why']}").pack(anchor="w")
 
     # 5. examples
     if examples:
@@ -1069,6 +1222,12 @@ def show_result_window(payload: dict, report_md: Path, viz: dict | None = None,
             pass
         ttk.Label(root, text="Tester result - plain words, full workings in report.md",
                   font=("Segoe UI", 14, "bold"), background=BG).pack(anchor="w", padx=16, pady=(12, 4))
+        if payload.get("label_only_mode") or any(
+                isinstance(e, dict) and e.get("label_only_mode")
+                for e in (payload.get("models") or [])):
+            ttk.Label(root, text=LABEL_ONLY_NOTE + " Photos may be shown, but no box "
+                      "position entered any score.", foreground=WEAK, background=BG,
+                      font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=16)
         notebook = ttk.Notebook(root)
         notebook.pack(fill="both", expand=True, padx=12, pady=4)
         folders = folders or {}
@@ -1125,6 +1284,14 @@ def show_result_window(payload: dict, report_md: Path, viz: dict | None = None,
         if folders:
             ttk.Button(footer, text="Open this model's run folder",
                        command=lambda: current_folder() and open_path(current_folder())).pack(side="right", padx=8)
+
+            def open_graphs():
+                folder = current_folder()
+                if folder:
+                    open_path(Path(folder) / "graphs")
+
+            ttk.Button(footer, text="Open graphs folder", command=open_graphs).pack(
+                side="right", padx=8)
             if folders.get("__compare__"):
                 ttk.Button(footer, text="Open compare folder",
                            command=lambda: open_path(folders["__compare__"])).pack(side="right")

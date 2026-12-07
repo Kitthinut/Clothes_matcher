@@ -22,7 +22,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent
 TRAIN = ROOT.parent / "train"
-sys.path.insert(0, str(TRAIN))
+TEST_MODELS = TRAIN / "test_models"
+sys.path.insert(0, str(TEST_MODELS))
 
 from select_models import find_all_weights, load_models, pick_models  # noqa: E402
 # The single source of truth for annotation-head grouping.

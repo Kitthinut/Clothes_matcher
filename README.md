@@ -1,5 +1,7 @@
 # FRA362-3 Group13 || Raja_fashion
 
+[Project Reference — every file, rule and workflow](PROJECT_REFERENCE.md)
+
 **Find the same (or almost the same) clothes from your own closet given any fashion reference photo.**
 
 A complete open-source pipeline:
