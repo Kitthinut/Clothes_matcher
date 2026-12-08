@@ -91,6 +91,31 @@ def verdict_colour(verdict: str) -> str:
     return GREY
 
 
+def _classification_view(metrics: dict) -> tuple[list[dict], list[dict]]:
+    metrics = metrics if isinstance(metrics, dict) else {}
+    rows = []
+    for head, values in (metrics.get("per_head") or {}).items():
+        rows.append({
+            "head": str(head),
+            "label": str(head).replace("_", " ").title(),
+            "accuracy": _as_float(values.get("accuracy")),
+            "macro_f1": _as_float(values.get("macro_f1")),
+            "support": int(values.get("support", 0) or 0),
+        })
+    rows.sort(key=lambda row: (row["accuracy"], row["head"]))
+    groups = []
+    for dimension, title in (("by_garment", "Garment"), ("by_worn", "Worn")):
+        for name, result in sorted((metrics.get(dimension) or {}).items()):
+            overall = result.get("overall") or {}
+            groups.append({
+                "dimension": title, "name": str(name),
+                "accuracy": _as_float(overall.get("accuracy")),
+                "macro_f1": _as_float(overall.get("macro_f1")),
+                "support": int(overall.get("support", 0) or 0),
+            })
+    return rows, groups
+
+
 def build_model_view(entry: dict) -> dict:
     """Flatten one payload entry into exactly what the window shows."""
     entry = entry or {}
@@ -106,6 +131,9 @@ def build_model_view(entry: dict) -> dict:
     train_split = diag.get("train_split")
     overall_label = labels.get("overall") or {}
     box_label = diag.get("overall_box_label") or {}
+    classification_rows, classification_groups = _classification_view(
+        result.get("attribute_metrics") or entry.get("attribute_metrics") or {}
+    )
     ci = result.get("ci95") or [0.0, 0.0]
     if not isinstance(ci, (list, tuple)) or len(ci) < 2:
         ci = [0.0, 0.0]
@@ -155,6 +183,8 @@ def build_model_view(entry: dict) -> dict:
             "why": diag.get("plain_why", LABEL_ONLY_NOTE),
             "cards": cards, "train_map": None, "new_map": None, "gap": None,
             "heads": [], "actions": list(actions), "attention": [],
+            "classification_rows": classification_rows,
+            "classification_groups": classification_groups,
             "seen": diag.get("seen_text", "none"),
             "images": overall_label.get("images", 0),
             "true_boxes": overall_label.get("true_labels", 0),
@@ -211,6 +241,8 @@ def build_model_view(entry: dict) -> dict:
         "verdict_plain": diag.get("verdict_plain", ""), "why": diag.get("plain_why", ""),
         "cards": cards, "train_map": train_map, "new_map": new_map, "gap": gap,
         "heads": heads, "actions": list(actions),
+        "classification_rows": classification_rows,
+        "classification_groups": classification_groups,
         "attention": list(attention),
         "seen": diag.get("seen_text", "none"),
         "images": overall_label.get("images", 0),
@@ -499,7 +531,7 @@ def _label_words(name) -> str:
     return str(name or "?").replace("_", " ").capitalize()
 
 
-def right_wrong_lines(ex: dict | None, limit: int = 10) -> list[str]:
+def right_wrong_lines(ex: dict | None, limit: int | None = 10) -> list[str]:
     """Compact 'right / wrong' lines from one photo's match counts and confidences."""
     ex = ex if isinstance(ex, dict) else {}
     raw_active = ex.get("active_classes")
@@ -549,13 +581,13 @@ def right_wrong_lines(ex: dict | None, limit: int = 10) -> list[str]:
             lines.append(f"{label_words(name)} {conf[name]:.0%} ✓ right")
         elif name in extra:
             lines.append(f"{label_words(name)} {conf[name]:.0%} ✗ extra/wrong")
-        if len(lines) >= limit:
+        if limit is not None and len(lines) >= limit:
             return lines
     for name in missed:
         if not value_ok(name):
             continue
         lines.append(f"{label_words(name)} ✗ missed")
-        if len(lines) >= limit:
+        if limit is not None and len(lines) >= limit:
             break
     return lines
 
@@ -839,14 +871,17 @@ def build_results_window(tk, ttk, parent, entry, viz=None, examples=None, keep=N
     def visible() -> list[dict]:
         return order if state["worst_first"] else list(reversed(order))
 
-    pics = tk.Frame(win, bg=BG)
-    pics.pack(fill="x", padx=12)
+    content = ttk.Panedwindow(win, orient="vertical")
+    content.pack(fill="both", expand=True, padx=12, pady=(0, 6))
+    pics = tk.Frame(content, bg=BG)
+    photo_split = ttk.Panedwindow(pics, orient="horizontal")
+    photo_split.pack(fill="both", expand=True)
     left_col = tk.Frame(pics, bg=CARD, highlightbackground=LINE, highlightthickness=1,
                         padx=6, pady=6)
     right_col = tk.Frame(pics, bg=CARD, highlightbackground=LINE, highlightthickness=1,
                          padx=6, pady=6)
-    left_col.pack(side="left", fill="both", expand=True, padx=(0, 6))
-    right_col.pack(side="right", fill="both", expand=True, padx=(6, 0))
+    photo_split.add(left_col, weight=1)
+    photo_split.add(right_col, weight=1)
     tk.Label(left_col, text="Labelled picture (truth)", bg=CARD, fg=GOOD,
              font=("Segoe UI", 10, "bold")).pack(anchor="w")
     tk.Label(right_col, text="Model's view (predictions)", bg=CARD, fg="#f08c00",
@@ -855,43 +890,72 @@ def build_results_window(tk, ttk, parent, entry, viz=None, examples=None, keep=N
     right_img = tk.Label(right_col, bg=CARD, text="")
     left_img.pack(anchor="w")
     right_img.pack(anchor="w")
-    grouped_lbl = tk.Label(right_col, bg=CARD, fg="#222", wraplength=480,
-                           justify="left", text="")
+    grouped_lbl = tk.Label(right_col, bg=CARD, fg="#222", justify="left", text="")
     grouped_lbl.pack(anchor="w", pady=(4, 0))
 
     # Bars: what the human labelled vs what the model actually saw.
-    bars_box = tk.Frame(win, bg=CARD, highlightbackground=LINE, highlightthickness=1,
+    bars_box = tk.Frame(content, bg=CARD, highlightbackground=LINE, highlightthickness=1,
                         padx=8, pady=6)
-    bars_box.pack(fill="x", padx=12, pady=(8, 4))
-    true_col = tk.Frame(bars_box, bg=CARD)
-    model_col = tk.Frame(bars_box, bg=CARD)
-    true_col.pack(side="left", fill="both", expand=True, padx=(0, 8))
-    model_col.pack(side="right", fill="both", expand=True, padx=(8, 0))
+    bar_split = ttk.Panedwindow(bars_box, orient="horizontal")
+    bar_split.pack(fill="both", expand=True)
+    true_col = tk.Frame(bar_split, bg=CARD)
+    model_col = tk.Frame(bar_split, bg=CARD)
+    bar_split.add(true_col, weight=1)
+    bar_split.add(model_col, weight=1)
     tk.Label(true_col, text="What we labelled", bg=CARD, fg=GOOD,
              font=("Segoe UI", 10, "bold")).pack(anchor="w")
     tk.Label(model_col, text="What the model saw", bg=CARD, fg=BAR_MODEL,
              font=("Segoe UI", 10, "bold")).pack(anchor="w")
-    true_rows_box = tk.Frame(true_col, bg=CARD)
-    model_rows_box = tk.Frame(model_col, bg=CARD)
-    true_rows_box.pack(fill="x")
-    model_rows_box.pack(fill="x")
+
+    def scrollable_rows(parent):
+        canvas = tk.Canvas(parent, bg=CARD, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        rows = tk.Frame(canvas, bg=CARD)
+        window = canvas.create_window((0, 0), window=rows, anchor="nw")
+        rows.bind("<Configure>", lambda _event: canvas.configure(
+            scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(
+            window, width=event.width))
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        return rows
+
+    true_rows_box = scrollable_rows(true_col)
+    model_rows_box = scrollable_rows(model_col)
     per_image = {r.get("image"): r
                  for r in ((entry.get("label_only") or {}).get("per_image") or [])
                  if isinstance(r, dict)}
 
     def refresh_bars(ex):
         true_rows, model_rows = build_bars(ex)
-        _fill_bar_section(tk, true_rows_box, true_rows, "no labels on this photo")
-        _fill_bar_section(tk, model_rows_box, model_rows, "model saw nothing")
+        _fill_bar_section(tk, true_rows_box, true_rows, "no labels on this photo",
+                          max_rows=len(true_rows))
+        _fill_bar_section(tk, model_rows_box, model_rows, "model saw nothing",
+                          max_rows=len(model_rows))
 
-    verdicts = tk.Frame(win, bg=CARD, highlightbackground=LINE, highlightthickness=1,
+    verdicts = tk.Frame(content, bg=CARD, highlightbackground=LINE, highlightthickness=1,
                         padx=8, pady=8)
-    verdicts.pack(fill="x", padx=12, pady=(8, 4))
-    verdict_lbl = tk.Label(verdicts, bg=CARD, fg="#222", justify="left",
-                           font=("Segoe UI", 10), text="")
-    verdict_lbl.pack(anchor="w")
-    note_lbl = tk.Label(win, bg=BG, fg=GREY, font=("Segoe UI", 9), text="")
-    note_lbl.pack(anchor="w", padx=12, pady=(0, 10))
+    summary = tk.Text(verdicts, height=5, wrap="word", bg=CARD, fg="#222",
+                      font=("Segoe UI", 10), relief="flat", borderwidth=0,
+                      padx=2, pady=2)
+    summary_scroll = ttk.Scrollbar(verdicts, orient="vertical", command=summary.yview)
+    summary.configure(yscrollcommand=summary_scroll.set, state="disabled")
+    summary.pack(side="left", fill="both", expand=True)
+    summary_scroll.pack(side="right", fill="y")
+    note_lbl = tk.Label(verdicts, bg=CARD, fg=GREY, font=("Segoe UI", 9),
+                        justify="left", anchor="w", text="")
+    note_lbl.pack(fill="x", pady=(4, 0))
+
+    content.add(pics, weight=4)
+    content.add(bars_box, weight=2)
+    content.add(verdicts, weight=1)
+
+    def set_summary(text):
+        summary.configure(state="normal")
+        summary.delete("1.0", "end")
+        summary.insert("1.0", text)
+        summary.configure(state="disabled")
 
     def show():
         state["photos"] = []
@@ -901,7 +965,7 @@ def build_results_window(tk, ttk, parent, entry, viz=None, examples=None, keep=N
             left_img.configure(image="", text="No labelled picture available")
             right_img.configure(image="", text="No model view available")
             grouped_lbl.configure(text="")
-            verdict_lbl.configure(text="No example images in this payload.")
+            set_summary("No example images in this payload.")
             note_lbl.configure(text="")
             refresh_bars({})
             for btn in (prev, next, worst_btn, best_btn):
@@ -947,8 +1011,9 @@ def build_results_window(tk, ttk, parent, entry, viz=None, examples=None, keep=N
                 left_img.configure(image="", text=f"Could not draw: {' '.join(str(exc).split())[:60]}")
                 right_img.configure(image="", text="Could not draw image")
         grouped_lbl.configure(text="Grouped heads: " + (ex.get("grouped") or "none"))
-        lines = right_wrong_lines(ex)
-        verdict_lbl.configure(text="\n".join(lines) if lines else "No labels to compare.")
+        grouped_lbl.configure(wraplength=max(100, right_col.winfo_width() - 24))
+        lines = right_wrong_lines(ex, limit=None)
+        set_summary("\n".join(lines) if lines else "No labels to compare.")
         note_lbl.configure(text=f"{ex.get('title', '')} {_as_float(ex.get('score')):.0%} "
                                 f"{ex.get('note', '')}".strip())
 
@@ -977,6 +1042,10 @@ def build_results_window(tk, ttk, parent, entry, viz=None, examples=None, keep=N
     for button in (prev, next, worst_btn, best_btn, order_btn):
         button.pack(side="left", padx=(0, 6))
     ttk.Button(nav, text="Close", command=win.destroy).pack(side="right")
+    right_col.bind("<Configure>", lambda event: grouped_lbl.configure(
+        wraplength=max(100, event.width - 24)))
+    verdicts.bind("<Configure>", lambda event: note_lbl.configure(
+        wraplength=max(100, event.width - 24)))
     show()
     return win
 
@@ -1121,6 +1190,33 @@ def _model_page(tk, ttk, parent, view, examples, dataset, keep, graph_paths=()):
             if h["attention"] and h["why"]:
                 tk.Label(body, bg=BG, fg=GREY, wraplength=860, justify="left", anchor="w",
                          text=f"- {h['head'].replace('_', ' ')}: {h['why']}").pack(anchor="w")
+
+    if view.get("classification_rows"):
+        _section(tk, ttk, body, "Per-head accuracy and macro-F1",
+                 "Only labelled head targets are scored; N/A is included when a photo is marked done.")
+        table = tk.Frame(body, bg=CARD, highlightbackground=LINE,
+                         highlightthickness=1, padx=8, pady=6)
+        table.pack(fill="x")
+        for column, title in enumerate(("Head", "Accuracy", "Macro-F1", "Labels")):
+            tk.Label(table, text=title, bg=CARD, fg=GREY,
+                     font=("Segoe UI", 9, "bold")).grid(
+                row=0, column=column, padx=6, sticky="w")
+        for row_index, row in enumerate(view["classification_rows"], start=1):
+            tk.Label(table, text=row["label"], bg=CARD, anchor="w").grid(
+                row=row_index, column=0, padx=6, pady=2, sticky="w")
+            tk.Label(table, text=pct(row["accuracy"]), bg=CARD).grid(
+                row=row_index, column=1, padx=6)
+            tk.Label(table, text=pct(row["macro_f1"]), bg=CARD).grid(
+                row=row_index, column=2, padx=6)
+            tk.Label(table, text=str(row["support"]), bg=CARD, fg=GREY).grid(
+                row=row_index, column=3, padx=6)
+        for row in view.get("classification_groups") or []:
+            tk.Label(
+                body, bg=BG, fg=GREY, anchor="w",
+                text=(f"{row['dimension']} — {row['name']}: "
+                      f"accuracy {pct(row['accuracy'])}, macro-F1 "
+                      f"{pct(row['macro_f1'])}, labels {row['support']}"),
+            ).pack(anchor="w")
 
     # 5. examples
     if examples:

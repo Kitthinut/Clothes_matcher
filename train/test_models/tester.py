@@ -1862,8 +1862,8 @@ def _worn_group(value) -> str | None:
     return None
 
 
-def _worn_index(data_dir=None) -> dict[str, str]:
-    """Image stem -> recognised worn group from its JSON sidecar."""
+def _worn_index(data_dir=None, dataset_dir=None) -> dict[str, str]:
+    """Image stem/id -> recognised worn group from sidecars or dataset metadata."""
     base = Path(data_dir) if data_dir else ROOT.parent.parent / "data"
     values = {}
     if not base.is_dir():
@@ -1873,6 +1873,18 @@ def _worn_index(data_dir=None) -> dict[str, str]:
         group = _worn_group(data.get("worn"))
         if group:
             values[path.stem] = group
+    status_path = Path(dataset_dir) / "head_status.json" if dataset_dir else None
+    if status_path and status_path.is_file():
+        status_data = _read_json(status_path)
+        records = status_data.get("images") or {}
+        if isinstance(records, dict):
+            for record in records.values():
+                if not isinstance(record, dict):
+                    continue
+                group = _worn_group(record.get("worn"))
+                image_id = record.get("image_id")
+                if group and image_id:
+                    values[str(image_id)] = group
     return values
 
 
@@ -1961,6 +1973,90 @@ def _worn_metrics(det_records: list[dict], label_rows: list[dict]) -> dict:
             )
         results[group] = item
     return results
+
+
+def _classification_scores(pairs: list[tuple[str, str]]) -> dict:
+    """Accuracy and macro-F1 over the supplied labelled target/prediction pairs."""
+    if not pairs:
+        return {"support": 0, "accuracy": 0.0, "macro_f1": 0.0}
+    labels = sorted({value for pair in pairs for value in pair})
+    f1_values = []
+    for label in labels:
+        tp = sum(true == label and predicted == label for true, predicted in pairs)
+        fp = sum(true != label and predicted == label for true, predicted in pairs)
+        fn = sum(true == label and predicted != label for true, predicted in pairs)
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        f1_values.append(
+            2 * precision * recall / (precision + recall)
+            if precision + recall else 0.0
+        )
+    return {
+        "support": len(pairs),
+        "accuracy": round(sum(true == predicted for true, predicted in pairs)
+                          / len(pairs), 6),
+        "macro_f1": round(sum(f1_values) / len(f1_values), 6) if f1_values else 0.0,
+    }
+
+
+def _classification_report(records: list[dict], classes: dict | None = None) -> dict:
+    """Score only labelled attribute heads, grouped by garment and worn state.
+
+    Record targets with ``-1``/missing values are unknown and excluded. ``N/A``
+    remains a real class when the photo was marked done.
+    """
+    records = [row for row in records if isinstance(row, dict)]
+    heads = list(classes or {})
+    if not heads:
+        heads = sorted({
+            str(head)
+            for row in records
+            for head in (row.get("targets") or {})
+        })
+
+    def report_for(subset: list[dict]) -> dict:
+        per_head = {}
+        all_pairs = []
+        for head in heads:
+            pairs = []
+            for row in subset:
+                target = (row.get("targets") or {}).get(head)
+                if target is None or str(target) in {"", "-1"}:
+                    continue
+                predicted = (row.get("predictions") or {}).get(head)
+                pairs.append((str(target), str(predicted or "<missing>")))
+            if pairs:
+                per_head[head] = _classification_scores(pairs)
+                all_pairs.extend(pairs)
+        supported_f1 = [metric["macro_f1"] for metric in per_head.values()
+                         if metric["support"]]
+        overall = _classification_scores(all_pairs)
+        overall["macro_f1"] = round(
+            sum(supported_f1) / len(supported_f1), 6
+        ) if supported_f1 else 0.0
+        return {"overall": overall, "per_head": per_head}
+
+    by_garment = {}
+    garments = sorted({str(row.get("garment_type") or "unknown") for row in records})
+    for garment in garments:
+        by_garment[garment] = report_for([
+            row for row in records
+            if str(row.get("garment_type") or "unknown") == garment
+        ])
+    by_worn = {}
+    worn_groups = sorted({
+        _worn_group(row.get("worn")) or "unknown" for row in records
+    })
+    for worn_group in worn_groups:
+        by_worn[worn_group] = report_for([
+            row for row in records
+            if (_worn_group(row.get("worn")) or "unknown") == worn_group
+        ])
+    return {
+        **report_for(records),
+        "by_garment": by_garment,
+        "by_worn": by_worn,
+    }
 
 
 def _tune_confidence_thresholds(det_records: list[dict], class_names,
@@ -2117,6 +2213,7 @@ def _evaluate_split(ctx: dict, split: str, conf: float, device, pi, schema, data
     categories_for_garment = _garment_categories(ctx)
     gt_by_image, pred_by_image = {}, {}
     det_records, label_rows, matches, seen_inputs = [], [], [], []
+    attribute_records = []
     stats = defaultdict(lambda: {"n": 0, "found": 0, "right": 0, "iou": 0.0})
     confusions = Counter()
     label_by_class = defaultdict(lambda: {"support": 0, "predicted_count": 0, "tp": 0})
@@ -2179,6 +2276,10 @@ def _evaluate_split(ctx: dict, split: str, conf: float, device, pi, schema, data
         used = set()
         for gt_name, gt_box in gts:
             head, true_value = _head_value(gt_name, pi, schema)
+            try:
+                garment_type = pi._parse_head_class(gt_name, schema=schema)[0]
+            except Exception:
+                garment_type = None
             row = stats[head]
             row["n"] += 1
             label_by_class[gt_name]["support"] += 1
@@ -2214,6 +2315,16 @@ def _evaluate_split(ctx: dict, split: str, conf: float, device, pi, schema, data
                     label_by_class[gt_name]["tp"] += 1
                 matches.append({"image": image.name, "true": gt_name,
                                 "predicted": named_pred})
+            selected_name = best_pred if best_i >= 0 and best_iou >= 0.5 else "<missing>"
+            predicted_head, predicted_value = _head_value(selected_name, pi, schema)
+            attribute_records.append({
+                "garment_type": garment_type or "unknown",
+                "worn": worn_group or "unknown",
+                "targets": {head: true_value},
+                "predictions": {
+                    head: predicted_value if predicted_head == head else "<missing>"
+                },
+            })
         true_counts = Counter(name for name, _box in gts)
         pred_counts = Counter(name for name, _c, _b in predictions)
         for name, count in pred_counts.items():
@@ -2304,6 +2415,7 @@ def _evaluate_split(ctx: dict, split: str, conf: float, device, pi, schema, data
                           confusions.items(), key=lambda kv: (-kv[1], kv[0]))]
     return {"detection": detection, "label_only": label_only, "per_head": per_head,
             "worn_metrics": _worn_metrics(det_records, label_rows),
+            "attribute_metrics": _classification_report(attribute_records),
             "confusions": confusion_rows, "consistency": _sidecar_consistency(
                 matches, data_dir, pi, schema),
             "det_records": det_records, "seen_inputs": seen_inputs}
@@ -2612,7 +2724,7 @@ def _run_one(weights, *, splits, conf: float, imgsz, device, min_acc: float,
                                 trained_heads=trained_heads)
     active.update(config_info)
     ctx["active_classes"] = active
-    worn_by_image = _worn_index(data_dir)
+    worn_by_image = _worn_index(data_dir, ctx["dataset"])
     stored_thresholds = ctx["meta"].get("confidence_thresholds")
     class_thresholds = {}
     calibration = None
@@ -2730,6 +2842,7 @@ def _run_one(weights, *, splits, conf: float, imgsz, device, min_acc: float,
         "heldout": held["detection"], "per_class": held["detection"]["per_class"],
         "confidence_thresholds": class_thresholds,
         "worn_metrics": held["worn_metrics"],
+        "attribute_metrics": held["attribute_metrics"],
         "consistency": held["consistency"], "ci95": _wilson(right_total, n_total),
         "gap_train_minus_val": gap, "train_test_gap": gap,
         "verdict": verdict, "reasons": [f"train mAP50 {train_map:.3f} minus new-photo "
@@ -2747,6 +2860,7 @@ def _run_one(weights, *, splits, conf: float, imgsz, device, min_acc: float,
             "split": split, "detection": ev["detection"], "confusions": ev["confusions"],
             "label_only": ev["label_only"], "consistency": ev["consistency"],
             "worn_metrics": ev["worn_metrics"],
+            "attribute_metrics": ev["attribute_metrics"],
             "per_head_stats": {h: {"n": r["n"], "found": r["found"],
                                    "iou": r["iou"], "right": r["right"]}
                                for h, r in ev["per_head"].items()},
@@ -2899,7 +3013,7 @@ def _run_one_label_only(weights, *, splits, conf: float, imgsz, device, min_acc:
                                 trained_heads=trained_heads)
     active.update(config_info)
     ctx["active_classes"] = active
-    worn_by_image = _worn_index(data_dir)
+    worn_by_image = _worn_index(data_dir, ctx["dataset"])
     stored_thresholds = ctx["meta"].get("confidence_thresholds")
     class_thresholds = stored_thresholds if isinstance(stored_thresholds, dict) else {}
     clean_thresholds = {}
@@ -3138,7 +3252,38 @@ def format_markdown(payload: dict) -> str:
             worn_rows += 1
     if not worn_rows:
         lines.append("| (no recognized worn values) | 0 | n/a | n/a | n/a | n/a | n/a |")
-    lines += ["", "## 4. Per-head box vs label (held-out split)", "",
+    lines += ["", "## 4. Per-head accuracy and macro-F1 (labelled heads only)", "",
+              "| Model | Group | Head | Accuracy | Macro-F1 | Labels |",
+              "|---|---|---|---:|---:|---:|"]
+    classification_rows = 0
+    for entry in models:
+        result = entry.get("result") or {}
+        metrics = result.get("attribute_metrics") or {}
+        for head, values in (metrics.get("per_head") or {}).items():
+            lines.append(
+                f"| {entry.get('model', '?')} | all | {head} | "
+                f"{float(values.get('accuracy', 0) or 0):.1%} | "
+                f"{float(values.get('macro_f1', 0) or 0):.1%} | "
+                f"{int(values.get('support', 0) or 0)} |")
+            classification_rows += 1
+        for dimension in ("by_garment", "by_worn"):
+            for group, group_result in (metrics.get(dimension) or {}).items():
+                overall = group_result.get("overall") or {}
+                lines.append(
+                    f"| {entry.get('model', '?')} | {dimension}: {group} | all | "
+                    f"{float(overall.get('accuracy', 0) or 0):.1%} | "
+                    f"{float(overall.get('macro_f1', 0) or 0):.1%} | "
+                    f"{int(overall.get('support', 0) or 0)} |")
+                for head, values in (group_result.get("per_head") or {}).items():
+                    lines.append(
+                        f"| {entry.get('model', '?')} | {dimension}: {group} | {head} | "
+                        f"{float(values.get('accuracy', 0) or 0):.1%} | "
+                        f"{float(values.get('macro_f1', 0) or 0):.1%} | "
+                        f"{int(values.get('support', 0) or 0)} |")
+                classification_rows += 1
+    if not classification_rows:
+        lines.append("| (no labelled-head classification metrics) | - | - | n/a | n/a | 0 |")
+    lines += ["", "## 5. Per-head box vs label (held-out split)", "",
               "found% = same-head box with IoU >= 0.5; label% = right value when found; "
               "e2e% = right value out of every true part.", "",
               "| Model | Head | n | found% | label% | e2e% | drop | problem |",
