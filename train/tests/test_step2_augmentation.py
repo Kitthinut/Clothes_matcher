@@ -10,7 +10,7 @@ import pytest
 import yaml
 from PIL import Image
 
-TRAIN_DIR = Path(__file__).resolve().parent
+TRAIN_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TRAIN_DIR))
 
 import build_dataset  # noqa: E402

@@ -8,11 +8,15 @@ import json
 from pathlib import Path
 
 try:
+    from ._bootstrap import TRAIN_DIR as ROOT
+except ImportError:
+    from _bootstrap import TRAIN_DIR as ROOT
+
+try:
     from .predict import predict_image
 except ImportError:
     from predict import predict_image
 
-ROOT = Path(__file__).resolve().parent
 DEFAULT_DATA = ROOT.parent / "data"
 DEFAULT_DATASET = ROOT / "multi-models" / "dataset"
 DEFAULT_MODELS = ROOT / "multi-models"

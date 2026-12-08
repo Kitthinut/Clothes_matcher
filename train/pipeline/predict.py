@@ -9,11 +9,15 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 try:
+    from ._bootstrap import TRAIN_DIR as ROOT
+except ImportError:
+    from _bootstrap import TRAIN_DIR as ROOT
+
+try:
     from .train_attr import classify_crops, load_attribute_model
 except ImportError:
     from train_attr import classify_crops, load_attribute_model
 
-ROOT = Path(__file__).resolve().parent
 DEFAULT_MODELS = ROOT / "multi-models"
 VALID_HEADS = {
     "top": ("length", "pattern", "neck", "sleeve_left", "sleeve_right"),

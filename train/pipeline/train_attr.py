@@ -12,7 +12,11 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+try:
+    from ._bootstrap import TRAIN_DIR as ROOT
+except ImportError:
+    from _bootstrap import TRAIN_DIR as ROOT
+
 DEFAULT_DATASET = ROOT / "multi-models" / "dataset_attr"
 DEFAULT_OUT = ROOT / "multi-models"
 LOCAL_HEADS = {"neck", "sleeve_left", "sleeve_right"}

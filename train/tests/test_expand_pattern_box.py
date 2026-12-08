@@ -1,15 +1,22 @@
-"""Tests for train/expand_pattern_box.py (run with pytest)."""
+"""Tests for the pattern-box utility."""
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import expand_pattern_box as epb  # noqa: E402
+TRAIN_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TRAIN_DIR))
+UTILITY = TRAIN_DIR / "fix-data" / "expand_pattern_box.py"
+SPEC = importlib.util.spec_from_file_location("expand_pattern_box", UTILITY)
+if SPEC is None or SPEC.loader is None:
+    raise ImportError(f"Could not load pattern-box utility: {UTILITY}")
+epb = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(epb)
 
 
 def _write_json(path: Path, objects: list[dict], **extra) -> None:

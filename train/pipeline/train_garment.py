@@ -9,12 +9,16 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    from ._bootstrap import TRAIN_DIR as ROOT
+except ImportError:
+    from _bootstrap import TRAIN_DIR as ROOT
+
 from build_garment_dataset import (
     DEFAULT_DATA, DEFAULT_OUT as DEFAULT_DATASET, DEFAULT_SOURCE,
     build_garment_dataset,
 )
 
-ROOT = Path(__file__).resolve().parent
 DEFAULT_MODELS = ROOT / "multi-models"
 VERSION_RE = re.compile(r"^garment_v(\d+)\.pt$")
 

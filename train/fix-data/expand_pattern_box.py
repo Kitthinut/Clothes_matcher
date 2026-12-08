@@ -5,8 +5,8 @@
 (หรือ fit สำหรับ bottom ถ้าไม่มี length) แทน box เล็ก ๆ เดิม
 
 Usage:
-    python train/fix-data/expand_pattern_box.py --data-dir search/database/images
-    python train/fix-data/expand_pattern_box.py --data-dir search/database/images --dry-run
+    python fix-data/expand_pattern_box.py --data-dir search/database/images
+    python fix-data/expand_pattern_box.py --data-dir search/database/images --dry-run
 """
 
 from __future__ import annotations

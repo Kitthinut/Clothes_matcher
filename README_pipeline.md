@@ -7,6 +7,8 @@ edit annotation JSONs.
 
 Run commands from `train/`. Install the project dependencies first with
 `python -m pip install -r requirements.txt`.
+The staged implementations live in `pipeline/`, and focused tests are in
+`tests/`.
 
 ## 1. Annotate and build shared status/splits
 
@@ -50,10 +52,10 @@ predictions for attribute heads an image never labels.
 ## 3. Train the garment detector
 
 ```powershell
-python build_garment_dataset.py
-python train_garment.py --epochs 100
+python pipeline/build_garment_dataset.py
+python pipeline/train_garment.py --epochs 100
 # Optional image twins, assigned to the source image's split:
-python train_garment.py --flip --greyscale
+python pipeline/train_garment.py --flip --greyscale
 ```
 
 The builder creates a two-class YOLO dataset (`top`, `bottom`) under
@@ -64,10 +66,10 @@ preferring `length`, `pattern`, or `fit` boxes. Versioned outputs are
 ## 4. Train masked attribute heads
 
 ```powershell
-python build_attr_dataset.py
-python train_attr.py --epochs 50
+python pipeline/build_attr_dataset.py
+python pipeline/train_attr.py --epochs 50
 # Optional cross-validation across the training split:
-python train_attr.py --kfold 5
+python pipeline/train_attr.py --kfold 5
 ```
 
 `build_attr_dataset.py` writes padded garment crops, `labels.csv`, and
@@ -86,7 +88,7 @@ classes, counts, validation thresholds, and per-head metrics.
 ## 5. Train worn-state context
 
 ```powershell
-python train_worn.py --epochs 50
+python pipeline/train_worn.py --epochs 50
 ```
 
 The builder uses the same split and copies images to
@@ -99,7 +101,7 @@ variants map to one training class. Outputs are `worn_vN.pt` and
 ## 6. Predict and evaluate
 
 ```powershell
-python predict.py path/to/image.jpg
+python pipeline/predict.py path/to/image.jpg
 python test_models/tester.py --cli
 ```
 
@@ -112,7 +114,7 @@ condition, using labelled targets only.
 ## 7. Suggest labels for review
 
 ```powershell
-python suggest_labels.py
+python pipeline/suggest_labels.py
 ```
 
 Suggestions are written separately under `multi-models/suggestions/`. Outputs

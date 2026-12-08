@@ -10,10 +10,14 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    from ._bootstrap import TRAIN_DIR as ROOT
+except ImportError:
+    from _bootstrap import TRAIN_DIR as ROOT
+
 from build_dataset import SPLITS
 from build_garment_dataset import DEFAULT_DATA, DEFAULT_SOURCE
 
-ROOT = Path(__file__).resolve().parent
 DEFAULT_MODELS = ROOT / "multi-models"
 DEFAULT_DATASET = DEFAULT_MODELS / "dataset_worn"
 ALLOWED_WORN = {"on_body", "flat", "hanging", "flat_hanging", "flat/hanging"}

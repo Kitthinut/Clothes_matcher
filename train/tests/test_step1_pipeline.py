@@ -10,21 +10,20 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-TRAIN_DIR = Path(__file__).resolve().parent
+TRAIN_DIR = Path(__file__).resolve().parents[1]
 ANNOTATE_DIR = TRAIN_DIR.parent / "annotate"
 sys.path.insert(0, str(TRAIN_DIR))
 sys.path.insert(0, str(TRAIN_DIR / "test_models"))
 sys.path.insert(0, str(ANNOTATE_DIR))
 
 import build_dataset  # noqa: E402
-import build_attr_dataset  # noqa: E402
-import build_garment_dataset  # noqa: E402
 import label as annotation_label  # noqa: E402
-import suggest_labels  # noqa: E402
 import train as train_pipeline  # noqa: E402
-import train_attr  # noqa: E402
-import train_worn  # noqa: E402
 import tester  # noqa: E402
+from pipeline import (  # noqa: E402
+    build_attr_dataset, build_garment_dataset, suggest_labels, train_attr,
+    train_worn,
+)
 
 
 def test_training_defaults_and_rect_compatibility() -> None:

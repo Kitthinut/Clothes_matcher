@@ -11,9 +11,13 @@ from pathlib import Path
 import yaml
 from PIL import Image, ImageOps
 
+try:
+    from ._bootstrap import TRAIN_DIR as ROOT
+except ImportError:
+    from _bootstrap import TRAIN_DIR as ROOT
+
 from build_dataset import SPLITS
 
-ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = ROOT.parent
 DEFAULT_DATA = PROJECT_ROOT / "data"
 DEFAULT_SOURCE = ROOT / "multi-models" / "dataset"
