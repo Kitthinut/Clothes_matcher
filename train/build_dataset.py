@@ -8,8 +8,9 @@
 Re-run it whenever labels change. The dataset is rebuilt from scratch under
 ``<out>/dataset/`` with ``images/{train,val,test}``, ``labels/{train,val,test}``,
 ``data.yaml`` and ``dataset_report.json``. The default split is 70% train /
-15% validation / 15% test, assigned by a hash of the JSON stem so an image never
-jumps between splits when the dataset grows. Override with --val / --test;
+15% test, assigned by a stable hash of the relative JSON path and optional worn
+condition so an image never jumps between splits when the dataset grows.
+Override with --val / --test;
 train gets the remainder (100 - val - test). The effective percentages are
 recorded in ``dataset_report.json`` under "split_percent".
 
@@ -70,9 +71,11 @@ def validate_split(val_pct: int, test_pct: int) -> int:
     return 100 - val_pct - test_pct
 
 
-def split_of(key: str, val_pct: int = VAL_PCT, test_pct: int = TEST_PCT) -> str:
-    """Stable hash-based split assignment for a JSON stem."""
-    h = int(hashlib.sha1(key.encode()).hexdigest(), 16) % 100
+def split_of(key: str, val_pct: int = VAL_PCT, test_pct: int = TEST_PCT,
+             worn: str | None = None) -> str:
+    """Stable hash split, optionally stratified by the raw worn condition."""
+    split_key = f"{worn or '<missing>'}\0{key}" if worn is not None else key
+    h = int(hashlib.sha1(split_key.encode()).hexdigest(), 16) % 100
     if h < test_pct:
         return "test"
     if h < test_pct + val_pct:
@@ -201,6 +204,136 @@ def expected_class_names(schema: dict) -> list[str]:
     return sorted(expected)
 
 
+def _box_edges(box: list[float]) -> tuple[float, float, float, float]:
+    cx, cy, width, height = box
+    return cx - width / 2, cy - height / 2, cx + width / 2, cy + height / 2
+
+
+def _overlap_fraction_of_smaller(first: list[float], second: list[float]) -> float:
+    ax1, ay1, ax2, ay2 = _box_edges(first)
+    bx1, by1, bx2, by2 = _box_edges(second)
+    intersection = max(0.0, min(ax2, bx2) - max(ax1, bx1)) * max(
+        0.0, min(ay2, by2) - max(ay1, by1)
+    )
+    smaller_area = min(first[2] * first[3], second[2] * second[3])
+    return intersection / smaller_area if smaller_area > 0 else 0.0
+
+
+def _union_boxes(boxes: list[list[float]]) -> list[float]:
+    edges = [_box_edges(box) for box in boxes]
+    left = min(edge[0] for edge in edges)
+    top = min(edge[1] for edge in edges)
+    right = max(edge[2] for edge in edges)
+    bottom = max(edge[3] for edge in edges)
+    return [(left + right) / 2, (top + bottom) / 2, right - left, bottom - top]
+
+
+def group_garment_objects(objects: list, schema: dict, done: bool) -> list[dict]:
+    """Cluster overlapping region annotations and build per-garment head status."""
+    entries = []
+    for obj in objects:
+        if not isinstance(obj, dict):
+            continue
+        cls, region = obj.get("cls"), obj.get("region")
+        if cls not in schema.get("classes", []):
+            continue
+        if region not in schema.get("regions", {}).get(cls, []):
+            continue
+        clipped = clip_box(obj.get("box"))
+        if clipped is None:
+            continue
+        attrs = obj.get("attrs")
+        normalized = dict(obj, box=clipped, attrs=attrs if isinstance(attrs, dict) else {})
+        entries.append(normalized)
+
+    parent = list(range(len(entries)))
+    component_regions = [{str(obj["region"])} for obj in entries]
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(first: int, second: int) -> None:
+        first_root, second_root = find(first), find(second)
+        if first_root != second_root:
+            if component_regions[first_root] & component_regions[second_root]:
+                return
+            parent[second_root] = first_root
+            component_regions[first_root].update(component_regions[second_root])
+
+    for first in range(len(entries)):
+        for second in range(first + 1, len(entries)):
+            if entries[first]["cls"] != entries[second]["cls"]:
+                continue
+            if _overlap_fraction_of_smaller(
+                    entries[first]["box"], entries[second]["box"]) >= 0.6:
+                union(first, second)
+
+    clusters: dict[int, list[dict]] = {}
+    for index, obj in enumerate(entries):
+        clusters.setdefault(find(index), []).append(obj)
+
+    valid_heads = {
+        cls: list(dict.fromkeys(schema.get("regions", {}).get(cls, [])))
+        for cls in schema.get("classes", [])
+    }
+    results = []
+    for cluster in clusters.values():
+        cls = cluster[0]["cls"]
+        preferred = [
+            item["box"] for item in cluster
+            if item["region"] in {"length", "pattern", "fit"}
+        ]
+        box = _union_boxes(preferred or [item["box"] for item in cluster])
+        heads = {
+            region: {"status": "na" if done else "unknown"}
+            for region in valid_heads.get(cls, [])
+        }
+        values_by_head: dict[str, set[str]] = defaultdict(set)
+        present_heads = set()
+        invalid_heads = set()
+        regions = []
+        for obj in cluster:
+            region = str(obj["region"])
+            present_heads.add(region)
+            attr = attribute_for_region(region)
+            raw_value = (obj.get("attrs") or {}).get(attr)
+            value = None
+            if raw_value is not None:
+                raw_value = str(raw_value)
+                allowed = schema.get("attributes", {}).get(cls, {}).get(attr, [])
+                if raw_value not in allowed:
+                    invalid_heads.add(region)
+                else:
+                    value = merged_attribute_value(schema, cls, attr, raw_value)
+                    values_by_head[region].add(value)
+            regions.append({"region": region, "box": obj["box"], "value": value})
+        conflicts = []
+        for head in present_heads:
+            values = values_by_head.get(head, set())
+            if head in invalid_heads:
+                heads[head] = {"status": "unknown"}
+                conflicts.append(head)
+            elif len(values) == 1:
+                heads[head] = {"status": "labelled", "value": next(iter(values))}
+            elif len(values) > 1:
+                heads[head] = {"status": "unknown"}
+                conflicts.append(head)
+            else:
+                heads[head] = {"status": "unknown"}
+        results.append({
+            "id": len(results),
+            "cls": cls,
+            "box": box,
+            "heads": heads,
+            "regions": regions,
+            "conflicting_heads": conflicts,
+        })
+    return results
+
+
 def read_json(path: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -252,12 +385,15 @@ def build_multi_dataset(data_dir: Path, out: Path, schema: dict,
 
     # Collect first so the class list is complete before label indices are assigned.
     collected: dict[str, dict] = {}
+    head_status: dict[str, dict] = {}
+    used_image_ids: set[str] = set()
     names_set: set[str] = set()
     regions_set: set[str] = set()
     skipped = Counter()
     warns = []
 
-    for jp in sorted(data_dir.rglob("*.json")):
+    data_root = Path(data_dir).resolve()
+    for jp in sorted(data_root.rglob("*.json")):
         try:
             meta = json.loads(jp.read_text(encoding="utf-8"))
         except Exception as exc:
@@ -270,6 +406,32 @@ def build_multi_dataset(data_dir: Path, out: Path, schema: dict,
         if img is None:
             skipped["image file missing"] += 1
             continue
+
+        source_json = jp.relative_to(data_root).as_posix()
+        worn = meta.get("worn")
+        worn_key = str(worn).strip() if worn is not None else None
+        split = split_of(source_json, val_pct, test_pct, worn=worn_key)
+        output_id = jp.stem
+        if output_id.casefold() in used_image_ids:
+            output_id = f"{jp.stem}_{hashlib.sha1(source_json.encode()).hexdigest()[:8]}"
+        suffix = 2
+        base_output_id = output_id
+        while output_id.casefold() in used_image_ids:
+            output_id = f"{base_output_id}_{suffix}"
+            suffix += 1
+        used_image_ids.add(output_id.casefold())
+
+        garments = group_garment_objects(
+            meta["objects"], schema, done=meta.get("done") is True)
+        head_status[source_json] = {
+            "source_json": source_json,
+            "image": img.relative_to(data_root).as_posix(),
+            "image_id": output_id,
+            "split": split,
+            "worn": worn,
+            "done": meta.get("done") is True,
+            "garments": garments,
+        }
 
         boxes = []
         for raw_obj in meta["objects"]:
@@ -290,8 +452,9 @@ def build_multi_dataset(data_dir: Path, out: Path, schema: dict,
             skipped["no labeled region boxes"] += 1
             continue
 
-        split = split_of(jp.stem, val_pct, test_pct)  # same hash split everywhere
-        collected[jp.stem] = {"split": split, "image": img, "boxes": boxes}
+        collected[source_json] = {
+            "split": split, "image_id": output_id, "image": img, "boxes": boxes,
+        }
         names_set.update(name for name, _ in boxes)
 
     names = sorted(names_set)
@@ -302,10 +465,11 @@ def build_multi_dataset(data_dir: Path, out: Path, schema: dict,
     garment_inst = Counter()
     garment_images = defaultdict(Counter)
 
-    for stem, item in collected.items():
+    for source_json, item in collected.items():
         split = item["split"]
         n_images[split] += 1
-        dest = ds / "images" / split / (stem + item["image"].suffix.lower())
+        image_id = item["image_id"]
+        dest = ds / "images" / split / (image_id + item["image"].suffix.lower())
         shutil.copy2(item["image"], dest)
 
         lines = []
@@ -319,7 +483,7 @@ def build_multi_dataset(data_dir: Path, out: Path, schema: dict,
             seen_garments.add(garment)
         for garment in seen_garments:
             garment_images[garment][split] += 1
-        (ds / "labels" / split / (stem + ".txt")).write_text(
+        (ds / "labels" / split / (image_id + ".txt")).write_text(
             "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8"
         )
 
@@ -335,6 +499,15 @@ def build_multi_dataset(data_dir: Path, out: Path, schema: dict,
         encoding="utf-8",
     )
 
+    status_counts: dict[str, Counter] = defaultdict(Counter)
+    for record in head_status.values():
+        for garment in record["garments"]:
+            for head, state in garment["heads"].items():
+                status_counts[head][state["status"]] += 1
+    status_summary = {
+        head: {state: status_counts[head][state] for state in ("labelled", "na", "unknown")}
+        for head in sorted(status_counts)
+    }
     report = {
         "names": names,
         "regions": sorted(regions_set),
@@ -355,7 +528,14 @@ def build_multi_dataset(data_dir: Path, out: Path, schema: dict,
         },
         "missing_types": sorted(set(expected_class_names(schema)) - names_set),
         "skipped": dict(skipped),
+        "status_images": len(head_status),
+        "status_garments": sum(len(row["garments"]) for row in head_status.values()),
+        "head_status_counts": status_summary,
     }
+    (ds / "head_status.json").write_text(
+        json.dumps({"images": head_status}, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
     (ds / "dataset_report.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
     )
@@ -364,6 +544,11 @@ def build_multi_dataset(data_dir: Path, out: Path, schema: dict,
     print(f"Combined dataset -> {ds}")
     print(f"  classes: {len(names)}   regions: {len(report['regions'])}   "
           "images: " + ", ".join(f"{s}={n_images[s]}" for s in SPLITS))
+    print(f"  head-status images: {len(head_status)}   garments: "
+          f"{report['status_garments']}")
+    for head, counts in status_summary.items():
+        print(f"  {head}: labelled={counts['labelled']} "
+              f"N/A={counts['na']} unknown={counts['unknown']}")
     if skipped:
         print("  skipped:", dict(skipped))
     for warning in warns[:5]:

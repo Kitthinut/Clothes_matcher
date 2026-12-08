@@ -403,7 +403,7 @@ class App:
         self.done_forced.clear()
         for f in self.files:
             meta = self._read_meta(f.with_suffix(".json"))
-            if meta.get("done"):
+            if meta.get("done") is True:
                 self.done_forced.add(f)
             self.status[f] = (
                 "done" if f in self.done_forced
@@ -494,7 +494,7 @@ class App:
     def toggle_done(self):
         """Mark the current photo done in the task tracker (or undo that mark).
 
-        The flag is stored as ``"done": true`` in the JSON sidecar, so it
+        The boolean flag is stored in the JSON sidecar, including false, so it
         survives reopening the folder even if some attribute boxes are empty.
         """
         if self.cur is None or not self.files:
@@ -502,7 +502,7 @@ class App:
         f = self.files[self.cur]
         if f in self.done_forced:
             self.done_forced.discard(f)
-            self.meta.pop("done", None)
+            self.meta["done"] = False
             self.save()
             self.status[f] = self.status_of(self.objs)
             self.refresh_row(self.cur)
@@ -637,10 +637,11 @@ class App:
             or self.cur >= len(self.files)
         ):
             return
-        if not self.objs and not self.extra and not self.jp.exists():
+        current_file = self.files[self.cur]
+        if (not self.objs and not self.extra and not self.jp.exists()
+                and current_file not in self.done_forced):
             return  # just browsing: do not create empty label files
         meta = dict(self.meta)
-        current_file = self.files[self.cur]
         meta.update(
             {
                 "image": current_file.name,
@@ -648,10 +649,7 @@ class App:
                 "worn": self.worn.get(),
             }
         )
-        if current_file in self.done_forced:
-            meta["done"] = True
-        else:
-            meta.pop("done", None)
+        meta["done"] = current_file in self.done_forced
         meta["objects"] = [
             {
                 "cls": o["cls"],
