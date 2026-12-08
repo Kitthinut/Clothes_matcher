@@ -7,7 +7,8 @@
 A complete open-source pipeline:
 
 1. **Annotate** – label tops & bottoms with detailed attributes (and left/right sleeves)
-2. **Train** – one versioned YOLO detector for every labeled attribute region (`python train.py`)
+2. **Train** – the legacy versioned YOLO detector (`python train.py`) or the
+   optional garment / attribute / worn pipeline (`README_pipeline.md`)
 3. **Search** – detect attributes + dominant color → rank your closet items
 
 ---
@@ -20,7 +21,7 @@ A complete open-source pipeline:
 | Friends can help label | Clean JSON sidecar + strict photo checker + detailed HOW_TO_LABEL.md |
 | Low storage | Only images + small JSON (no huge annotation databases) |
 | Real-world usable | Color matching (HSV + curated palette) + attribute matching |
-| Familiar stack | Pure YOLO (Ultralytics) – detection or classification heads |
+| Familiar stack | Ultralytics detection plus a small PyTorch multi-head classifier |
 
 ---
 
@@ -38,8 +39,8 @@ raja_fashion/
 │
 ├── train/                     # Dataset building + YOLO training + evaluation + prediction
 │   ├── tasks.yaml             # Legacy per-task definitions (individual models)
-│   ├── build_dataset.py       # ONLY dataset builder: JSON → shared 70/15/15 YOLO dataset
-│   ├── train.py               # ONLY trainer: dataset build + versioned multi-attribute YOLO
+│   ├── build_dataset.py       # Legacy YOLO dataset + shared split/status builder
+│   ├── train.py               # Legacy versioned multi-attribute YOLO trainer
 │   ├── tester.py               # Combined tester: box/label diagnosis, metrics, reports
 │   ├── predict_image.py       # GUI: upload a photo → boxes + labelled confidence panel
 │   ├── select_models.py       # Shared popup / CLI model picker
@@ -56,15 +57,16 @@ raja_fashion/
 ├── data/                      # Your photos + closet database (not in git)
 │   └── closet/                # Put labeled closet items here
 │
-├── requirements.txt
+├── train/requirements.txt     # Python model/training dependencies
 └── README.md                  # ← you are here
 ```
 
-**One script per job.** `build_dataset.py` is the only dataset builder,
-`train.py` is the only trainer, `tester.py` is the only evaluator and
-`predict_image.py` is the photo GUI. The old `prepare_data.py` and
-`build_dataset_multi.py` helpers were **removed**; their functionality lives in
-`build_dataset.py` (which exposes `build_multi_dataset` / `SCHEMA_PATH`).
+The original one-stage workflow remains supported by `build_dataset.py`,
+`train.py`, `tester.py` and `predict_image.py`. The additional multi-stage
+workflow and its independent builders/trainers are documented in
+[`README_pipeline.md`](README_pipeline.md). The old `prepare_data.py` and
+`build_dataset_multi.py` helpers were **removed**; their legacy functionality
+lives in `build_dataset.py` (which exposes `build_multi_dataset` / `SCHEMA_PATH`).
 
 ---
 
@@ -95,7 +97,7 @@ flowchart TD
 # 1. Install
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
+pip install -r train/requirements.txt
 
 # 2. Check photos before labeling
 cd annotate
@@ -117,15 +119,15 @@ python train.py --epochs 80 --batch 16
 python build_dataset.py
 
 # 6. Diagnose the latest version (also run automatically after training)
-python tester.py model_v1                # use your version name
+python test_models/tester.py model_v1    # use your version name
 
 # 6b. Diagnose the models you select (popup picker, all, or explicit list).
 #     With no arguments a multi-select popup lists individual, versioned and
 #     legacy-multi weights; the held-out split is TEST by default.
-python tester.py
-python tester.py --all
-python tester.py model_v1 model_v2 --splits train,val,test
-python tester.py --cli                   # list available models, no GUI
+python test_models/tester.py
+python test_models/tester.py --all
+python test_models/tester.py model_v1 model_v2 --splits train,val,test
+python test_models/tester.py --cli       # list available models, no GUI
 
 # 7. Test a photo in the GUI: "Upload picture…" (top-left) + model picker.
 #    Detected labels, confidence and weights appear in the results panel.
@@ -142,8 +144,7 @@ python live_demo.py
 
 ### Training scripts and outputs
 
-There is **one** trainer: **`python train.py`** from `train/`. There is no
-separate individual-training path. Each run rebuilds the combined detection
+The legacy trainer is **`python train.py`** from `train/`. Each run rebuilds the combined detection
 dataset from every sidecar under `data/**/*.json`. Classes are `<region>_<value>`
 strings such as `neck_crew`, `sleeve_left_long` and `bottom_fit_skinny`, derived
 from `schema.yaml`. A category popup (grouped by head, with labelled-image
@@ -165,7 +166,7 @@ counts, `base`, `added`) for `tester.py`.
 - `latest.json` – `{"latest": "model_vN"}` for the newest version.
 - `config.json` – compatibility pointer to the latest version's metadata, read
   by `tester.py`. `multi.pt` / `best.pt` are aliases of the latest weights so
-  `select_models.py` and `python tester.py --all` keep working.
+  `select_models.py` and `python test_models/tester.py --all` keep working.
 - `dataset/data.yaml` and `dataset/dataset_report.json` – classes, image counts
   and train instances from the shared 70/15/15 hash split.
 
@@ -187,11 +188,11 @@ classes with >= 70 labelled images). The same fields are available as CLI flags
 `--data`, `--out`, `--val`, `--test`, `--model`). With no versions yet, the
 fresh base (`yolo11n.pt` by default)
 produces `model_v0.pt`; otherwise the latest version is selected by default and
-the new run becomes `model_vN+1`. The 4:3 portrait letterbox (`rect=True`) is
-the default; `--square` disables it. Horizontal flip is disabled automatically
-when any left/right sleeve class is present.
+the new run becomes `model_vN+1`. Square training is the default at `--imgsz
+800`; `--rect` opts into rectangular training. The optional `--flip` builder
+creates mirrored twins with left/right sleeve labels swapped.
 
-The only dataset builder is `python build_dataset.py` (from `train/`). It writes
+The legacy dataset builder is `python build_dataset.py` (from `train/`). It writes
 `multi-models/dataset/` and exposes `build_multi_dataset` / `SCHEMA_PATH` for
 `train.py`; no YOLO is needed just to rebuild the data. `train.py` also rebuilds
 `dataset/` on every run before training (`--data`, `--out`, `--val`, `--test`
@@ -205,7 +206,7 @@ colour dataset untouched. Then `python train.py --greyscale` trains on both the
 colour images and the twins, merged into `multi-models/dataset_mixed/`. Without
 that flag, training is unchanged; `model_vN.meta.json` records `greyscale: true/false`.
 
-Standalone diagnosis still works: `python tester.py` opens a multi-select
+Standalone diagnosis still works: `python test_models/tester.py` opens a multi-select
 model picker; model names, `--all` and `--cli` cover the scripted paths. It reads
 `config.json`, the `multi.pt` alias and `dataset/` for legacy/versioned models;
 the trainer calls the same `tester.py` helper itself. The held-out split is the
@@ -213,11 +214,11 @@ last split in `--splits` (**test** by default).
 
 ### Dataset split policy
 
-Every dataset split in this project — the shared dataset built by
-`build_dataset.py` and reused by `train.py` — uses
-**70% train / 15% validation / 15% test** by default. Assignment is hash-based
-(SHA-1 of the image stem), so an image never moves between splits when more data is
-added. To override the defaults, pass `--val` / `--test` to `train.py` (or
+The legacy shared dataset uses **70% train / 15% validation / 15% test** by
+default. Assignment is hash-based (SHA-1 of the source JSON path, with worn
+condition as an optional stratum), so each source image stays in one split.
+Augmentation twins inherit their source split. To override the defaults, pass
+`--val` / `--test` to `train.py` (or
 `build_dataset.py`): train takes the remaining `100 - val - test` percent and
 `val + test` must stay below 100. The effective percentages are recorded in each
 `dataset_report.json` under `split_percent`.
@@ -284,8 +285,8 @@ flowchart TD
     H --> I["9. tester.py on the NEW model -> metrics popup (mAP50, mAP50-95, precision, recall, F1, consistency, verdict, fingerprint); evaluation dict saved in model_vN.meta.json"]
 ```
 
-**Where next:** diagnose again any time with `python tester.py model_v1` (or
-`python tester.py --all`) from `train/` — `config.json` points at the latest
+**Where next:** diagnose again any time with `python test_models/tester.py model_v1` (or
+`python test_models/tester.py --all`) from `train/` — `config.json` points at the latest
 version's metadata. The `train_batchX.jpg` files in `train/multi-models/model_vN_run/`
 are debugging mosaics only; the real data stays in `train/multi-models/dataset/`.
 To continue training, simply run `python train.py` again: it picks the latest
@@ -400,7 +401,7 @@ These are heuristics, not statistical tests; always look at the sample sizes pri
 1. Label only the **neck** region on ~200 images.
 2. `cd train && python train.py` — creates `model_v0.pt` (fresh base) with a
    dataset summary and an `n/a` old-model report in the pre-training popup.
-3. `python tester.py --all` for a standalone diagnosis at any time.
+3. `python test_models/tester.py --all` for a standalone diagnosis at any time.
 4. If the model is healthy, expand labeling to length, sleeves, etc. and run
    `python train.py` again — the popup now shows the old version's overfit
    verdict and the new/relabeled image counts; the result is `model_v1.pt`.
