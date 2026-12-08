@@ -147,6 +147,22 @@ def attribute_for_region(region: str) -> str:
     return region
 
 
+def merged_attribute_value(schema: dict, cls: str, attr: str, value: str) -> str:
+    """Map a raw schema value to its optional training-label value."""
+    value_merges = schema.get("value_merges")
+    if value_merges is None:
+        return str(value)
+    if not isinstance(value_merges, dict):
+        raise ValueError("schema.value_merges must be a mapping")
+    class_merges = value_merges.get(cls, {})
+    if not isinstance(class_merges, dict):
+        raise ValueError(f"schema.value_merges.{cls} must be a mapping")
+    attr_merges = class_merges.get(attr, {})
+    if not isinstance(attr_merges, dict):
+        raise ValueError(f"schema.value_merges.{cls}.{attr} must be a mapping")
+    return str(attr_merges.get(value, value))
+
+
 def class_names_for_object(obj, schema: dict) -> tuple[list[str], str | None]:
     """Return (class names, valid region) for one annotation object."""
     if not isinstance(obj, dict):
@@ -166,6 +182,7 @@ def class_names_for_object(obj, schema: dict) -> tuple[list[str], str | None]:
     value = (obj.get("attrs") or {}).get(attr)
     if value is None or value not in allowed[attr]:
         return [], None
+    value = merged_attribute_value(schema, cls, attr, value)
 
     prefix = "" if cls == "top" else f"{cls}_"
     return [f"{prefix}{region}_{value}"], region
@@ -179,6 +196,7 @@ def expected_class_names(schema: dict) -> list[str]:
         for region in schema.get("regions", {}).get(cls, []):
             attr = attribute_for_region(region)
             for value in schema.get("attributes", {}).get(cls, {}).get(attr, []):
+                value = merged_attribute_value(schema, cls, attr, value)
                 expected.add(f"{prefix}{region}_{value}")
     return sorted(expected)
 
@@ -320,6 +338,7 @@ def build_multi_dataset(data_dir: Path, out: Path, schema: dict,
     report = {
         "names": names,
         "regions": sorted(regions_set),
+        "value_merges": schema.get("value_merges") or {},
         "split_percent": {"train": train_pct, "val": val_pct, "test": test_pct},
         "images": {split: n_images[split] for split in SPLITS},
         # Flat train counts kept for backwards compatibility with tester.py.

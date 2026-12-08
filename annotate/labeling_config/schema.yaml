@@ -49,6 +49,14 @@ attributes:
       - straight
       - baggy
 
+# Optional raw-value merges used only when building training classes.
+# The annotation JSON keeps its original value.
+value_merges:
+  top:
+    sleeve:
+      camis: strappy
+      sleeveless: strappy
+
 # Regions used by the label tool (one box per region/attribute)
 # Sleeves are explicitly left/right so the model can learn side.
 regions:

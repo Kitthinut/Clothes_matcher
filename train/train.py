@@ -7,6 +7,7 @@
     python train.py --fresh               # ignore old versions, start from yolo11n.pt
     python train.py --version model_v0    # continue from a specific version
     python train.py --greyscale           # mix in grey twins from dataset_grey
+    python train.py --flip                # mix in mirrored twins from dataset_flip
     python train.py --cli --categories neck_crew,neck_v   # headless selection
 
 Every successful run writes a new version under ``train/multi-models/``:
@@ -58,6 +59,7 @@ BASE_MODEL = "yolo11n.pt"
 FRESH = "fresh base"
 VERSION_RE = re.compile(r"^model_v(\d+)\.pt$")
 GREY_DATASET_NAME = "dataset_grey"
+FLIP_DATASET_NAME = "dataset_flip"
 MIXED_DATASET_NAME = "dataset_mixed"
 SELECTED_DATASET_NAME = "dataset_selected"
 DEFAULT_MIN_IMAGES = 70
@@ -315,11 +317,11 @@ def parse_categories_arg(text: str, available) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Greyscale augmentation: merge colour dataset + grey twins for training
+# Augmentation: merge colour data with requested grey / flip twins
 # ---------------------------------------------------------------------------
 
 def unique_filename(name: str, used: set[str]) -> str:
-    """Return a filename not in ``used`` (grey twins must stay unique)."""
+    """Return a filename not in ``used`` (all augmentation twins stay unique)."""
     if name not in used:
         used.add(name)
         return name
@@ -354,13 +356,10 @@ def write_merged_yaml(source_yaml: Path, mixed: Path) -> Path:
     return dest
 
 
-def merge_grey_dataset(source_ds: Path, grey_ds: Path, out: Path) -> Path:
-    """Build ``out/dataset_mixed`` with BOTH colour images and grey twins.
-
-    Rebuilt from scratch on every greyscale run. Images and labels are copied
-    verbatim with unique filenames; data.yaml is copied from the colour dataset
-    and repointed at the merged folder.
-    """
+def merge_augmented_datasets(source_ds: Path, out: Path, *,
+                             grey_ds: Path | None = None,
+                             flip_ds: Path | None = None) -> Path:
+    """Merge source images and requested twins with collision-safe filenames."""
     mixed = out / MIXED_DATASET_NAME
     if mixed.exists():
         shutil.rmtree(mixed)
@@ -370,10 +369,11 @@ def merge_grey_dataset(source_ds: Path, grey_ds: Path, out: Path) -> Path:
         img_dir.mkdir(parents=True, exist_ok=True)
         label_dir.mkdir(parents=True, exist_ok=True)
         used: set[str] = set()
-        roots = (
-            (source_ds / "images" / split, source_ds / "labels" / split),
-            (grey_ds / "images" / split, grey_ds / "labels" / split),
-        )
+        roots = [(source_ds / "images" / split, source_ds / "labels" / split)]
+        if grey_ds is not None:
+            roots.append((grey_ds / "images" / split, grey_ds / "labels" / split))
+        if flip_ds is not None:
+            roots.append((flip_ds / "images" / split, flip_ds / "labels" / split))
         for images_root, labels_root in roots:
             if not images_root.is_dir():
                 continue
@@ -385,8 +385,14 @@ def merge_grey_dataset(source_ds: Path, grey_ds: Path, out: Path) -> Path:
                 label = labels_root / (image.stem + ".txt")
                 if label.is_file():
                     shutil.copy2(label, label_dir / (Path(name).stem + ".txt"))
-    write_merged_yaml(source_ds / "data.yaml", mixed)
+    class_source = flip_ds if flip_ds is not None else source_ds
+    write_merged_yaml(class_source / "data.yaml", mixed)
     return mixed
+
+
+def merge_grey_dataset(source_ds: Path, grey_ds: Path, out: Path) -> Path:
+    """Compatibility wrapper for callers using the original grey-only helper."""
+    return merge_augmented_datasets(source_ds, out, grey_ds=grey_ds)
 
 
 # ---------------------------------------------------------------------------
@@ -494,7 +500,7 @@ def train_model(start_weights, data_yaml: Path, out: Path, tag: str,
 
 def build_plan_summary(names, regions, report, cur_fp, old_fp, new_paths,
                        relabeled_paths, old_name, old_eval, start_choice,
-                       greyscale: bool = False) -> str:
+                       greyscale: bool = False, flip: bool = False) -> str:
     images = report.get("images") or {}
     verdict = (old_eval or {}).get("overfit_verdict", "n/a")
     raw = (old_eval or {}).get("verdict", "")
@@ -504,6 +510,7 @@ def build_plan_summary(names, regions, report, cur_fp, old_fp, new_paths,
         f"  images  : train={images.get('train', 0)}  "
         f"val={images.get('val', 0)}  test={images.get('test', 0)}",
         f"  greyscale included : {'yes' if greyscale else 'no'}",
+        f"  flip included      : {'yes' if flip else 'no'}",
         f"  split   : {report.get('split_percent', {})}",
         f"  fingerprint : {fingerprint_text(cur_fp)}",
         f"  previous    : {fingerprint_text(old_fp)}",
@@ -852,6 +859,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--greyscale", action="store_true",
                     help=f"include grey twins from {GREY_DATASET_NAME} "
                          "(build them first with build_greyscale_dataset.py)")
+    ap.add_argument("--flip", action="store_true",
+                    help=f"include mirrored twins from {FLIP_DATASET_NAME} "
+                         "(build them first with build_flip_dataset.py)")
     ap.add_argument("--split", choices=("test", "val"), default="test",
                     help="held-out split used by evaluate.py")
     ap.add_argument("--cli", "--yes", action="store_true", dest="cli",
@@ -880,12 +890,20 @@ def main(argv=None) -> None:
         sys.exit(f"Data folder not found: {data_dir} (override with --data).")
 
     greyscale = bool(args.greyscale)
+    flip = bool(args.flip)
     grey_ds = out / GREY_DATASET_NAME
+    flip_ds = out / FLIP_DATASET_NAME
     if greyscale and not grey_ds.is_dir():
         sys.exit(
             f"--greyscale requested but no greyscale dataset found at {grey_ds}.\n"
             "Run 'python build_greyscale_dataset.py' from train/ first, then "
             "re-run 'python train.py --greyscale'."
+        )
+    if flip and not flip_ds.is_dir():
+        sys.exit(
+            f"--flip requested but no flipped dataset found at {flip_ds}.\n"
+            "Run 'python build_flip_dataset.py' from train/ first, then "
+            "re-run 'python train.py --flip'."
         )
 
     base_value = base_weights_value(args.model)
@@ -904,9 +922,25 @@ def main(argv=None) -> None:
         sys.exit("No usable labeled region boxes found. Check --data and schema.yaml.")
 
     source_ds = out / "dataset"
-    if greyscale:
-        source_ds = merge_grey_dataset(source_ds, grey_ds, out)
-        print(f"Greyscale twins included -> {source_ds}")
+    if flip:
+        flip_report = read_json(flip_ds / "dataset_report.json")
+        flipped_names = flip_report.get("names")
+        if not isinstance(flipped_names, list) or not flipped_names:
+            sys.exit(
+                f"Flip dataset report is missing class names: {flip_ds / 'dataset_report.json'}.\n"
+                "Rebuild it with 'python build_flip_dataset.py'."
+            )
+        names = [str(name) for name in flipped_names]
+    if greyscale or flip:
+        source_ds = merge_augmented_datasets(
+            source_ds, out,
+            grey_ds=grey_ds if greyscale else None,
+            flip_ds=flip_ds if flip else None,
+        )
+        included = ", ".join(
+            name for enabled, name in ((greyscale, "greyscale"), (flip, "flip")) if enabled
+        )
+        print(f"Augmentations included ({included}) -> {source_ds}")
 
     source_entries = dataset_entries(source_ds)
     source_fp = fingerprint_of(source_entries)
@@ -948,7 +982,7 @@ def main(argv=None) -> None:
         f"none (fresh base: {args.model})")
     summary = build_plan_summary(
         names, regions, report, source_fp, previous_fp, new_paths, relabeled_paths,
-        old_label, old_eval, start_choice, greyscale=greyscale,
+        old_label, old_eval, start_choice, greyscale=greyscale, flip=flip,
     )
     summary += ("\n\nNext: choose categories to train (70-image default rule); "
                 "unticked categories are excluded from training.")
@@ -1055,6 +1089,7 @@ def main(argv=None) -> None:
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "base_model": args.model,
         "greyscale": greyscale,
+        "flip": flip,
         "dataset": str(ds),
         "categories_config": cat_path.name,
         "all_classes": names,
