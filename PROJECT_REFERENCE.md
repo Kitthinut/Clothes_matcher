@@ -222,9 +222,13 @@ The legacy workflow remains supported:
 
 ```powershell
 cd train
+# Train without optional flip/greyscale twin datasets.
 python train.py --cli
+# Train the same detector with generated flip and greyscale twins added.
 python train.py --cli --flip --greyscale
+# Evaluate every trained legacy model across the default train/val/test splits.
 python test_models\tester.py --cli --all
+# Predict on this one image; this does not run a dataset evaluation.
 python test_models\predict_image.py ..\data\sample.jpg
 ```
 

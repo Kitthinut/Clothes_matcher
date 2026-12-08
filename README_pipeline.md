@@ -39,8 +39,14 @@ For each garment, `head_status.json` records each valid head as:
 The existing command remains supported and `yolo11n` remains its default:
 
 ```powershell
+# Train the legacy detector without optional flip/greyscale twin datasets.
 python train.py --cli
+# Train the same detector with generated flip and greyscale twins added.
 python train.py --cli --flip --greyscale
+# Evaluate every trained legacy model on the default train/val/test splits.
+python test_models\tester.py --cli --all
+# Run prediction on one photo instead of evaluating a dataset split.
+python test_models\predict_image.py ..\data\sample.jpg
 ```
 
 Training is square by default at `--imgsz 800`; `--rect` opts into rectangular
@@ -98,11 +104,11 @@ are `on_body`, `flat`, `hanging`, `flat_hanging`, and `flat/hanging`; flat
 variants map to one training class. Outputs are `worn_vN.pt` and
 `worn_vN.meta.json`.
 
-## 6. Predict and evaluate
+## 6. Predict with staged models
 
 ```powershell
+# Run staged worn-state, garment, and attribute prediction on one image.
 python pipeline/predict.py path/to/image.jpg
-python test_models/tester.py --cli
 ```
 
 Prediction returns the worn probabilities as soft context, garment boxes, and

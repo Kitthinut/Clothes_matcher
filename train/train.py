@@ -21,6 +21,7 @@ Every successful run writes a new version under ``train/multi-models/``:
                                (read by evaluate.py)
     multi.pt, best.pt          aliases of the latest version's weights
 
+
 The FULL dataset is always rebuilt from ``data/**/*.json`` sidecars with the shared
 70/15/15 hash split and lives at ``train/multi-models/dataset/``. Before training,
 the user picks which categories (heads/values) to actually train: a Tk checkbox
