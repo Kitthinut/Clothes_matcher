@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import shutil
 import sys
@@ -86,6 +87,27 @@ def find_image(jp: Path):
             if cand.exists():
                 return cand
     return None
+
+
+def clip_box(box) -> list[float] | None:
+    """Clip a normalized centre/size box to the image bounds."""
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        return None
+    try:
+        cx, cy, width, height = (float(value) for value in box)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(value) for value in (cx, cy, width, height)):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+
+    left, right = max(0.0, cx - width / 2), min(1.0, cx + width / 2)
+    top, bottom = max(0.0, cy - height / 2), min(1.0, cy + height / 2)
+    if left >= right or top >= bottom:
+        return None
+    return [(left + right) / 2, (top + bottom) / 2,
+            right - left, bottom - top]
 
 
 def schema_problems(o, schema):
@@ -232,7 +254,14 @@ def build_multi_dataset(data_dir: Path, out: Path, schema: dict,
             continue
 
         boxes = []
-        for obj in meta["objects"]:
+        for raw_obj in meta["objects"]:
+            if not isinstance(raw_obj, dict):
+                continue
+            obj = dict(raw_obj)
+            obj["box"] = clip_box(obj.get("box"))
+            if obj["box"] is None:
+                skipped["invalid box"] += 1
+                continue
             names, region = class_names_for_object(obj, schema)
             if not names:
                 continue

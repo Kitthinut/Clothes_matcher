@@ -208,7 +208,7 @@ def compat_config(meta: dict) -> dict:
     cfg.update({
         "mode": "detect",
         "model": meta.get("base_model", BASE_MODEL),
-        "imgsz": params.get("imgsz", 640),
+        "imgsz": params.get("imgsz", 800),
         "weights": meta.get("weights"),
     })
     return cfg
@@ -839,12 +839,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--init", metavar="PATH", help="start from this specific .pt")
     ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--batch", type=int, default=16)
-    ap.add_argument("--imgsz", type=int, default=640)
+    ap.add_argument("--imgsz", type=int, default=800)
     ap.add_argument("--device", help="0 for first GPU, cpu, mps ... (blank = auto)")
     ap.add_argument("--patience", type=int, default=30)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--square", action="store_true",
-                    help="force square training (default rect=True, 4:3 letterbox)")
+    rect_group = ap.add_mutually_exclusive_group()
+    rect_group.add_argument("--rect", dest="rect", action="store_true",
+                            help="use rectangular training (default: square)")
+    rect_group.add_argument("--square", dest="rect", action="store_false",
+                            help="legacy flag; square training is already the default")
+    ap.set_defaults(rect=False)
     ap.add_argument("--greyscale", action="store_true",
                     help=f"include grey twins from {GREY_DATASET_NAME} "
                          "(build them first with build_greyscale_dataset.py)")
@@ -917,9 +921,8 @@ def main(argv=None) -> None:
         "device": args.device or "",
         "patience": args.patience,
         "seed": args.seed,
-        "rect": not args.square,
-        "fliplr": 0.0 if any("left" in n.lower() or "right" in n.lower()
-                              for n in names) else 0.5,
+        "rect": args.rect,
+        "fliplr": 0.5,
         "val_pct": args.val,
         "test_pct": args.test,
     }
@@ -1020,8 +1023,6 @@ def main(argv=None) -> None:
           f"({selected_info['boxes_total']} labelled boxes)")
     entries = dataset_entries(ds)
     fp = fingerprint_of(entries)
-    params["fliplr"] = 0.0 if any("left" in n.lower() or "right" in n.lower()
-                                   for n in active) else 0.5
     selected_regions = sorted({class_head_value(name)[0] for name in active})
 
     version_no = latest["version"] + 1 if latest else 0
@@ -1058,6 +1059,7 @@ def main(argv=None) -> None:
         "categories_config": cat_path.name,
         "all_classes": names,
         "params": params,
+        "confidence_thresholds": {},
         "evaluation": None,
     }
     # Written again after a successful training run.
@@ -1079,6 +1081,7 @@ def main(argv=None) -> None:
                 device=params.get("device") or None, split=args.split,
             )
             meta["evaluation"] = evaluation
+            meta["confidence_thresholds"] = evaluation.get("confidence_thresholds") or {}
             write_json(meta_path, meta)
             write_json(out / "config.json", compat_config(meta))
         except Exception as exc:

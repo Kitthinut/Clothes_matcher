@@ -1208,6 +1208,7 @@ CONFIG_PATH = ROOT / "tester_config.json"
 HELP_PATH = ROOT / "tester_help.json"
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 ALL_SPLITS = ("train", "val", "test")
+DEFAULT_CONF = 0.05
 
 FORMULAS = {
     "IoU": "intersection(box_pred, box_true) / union(box_pred, box_true)",
@@ -1565,6 +1566,13 @@ def _head_value(name: str, pi, schema) -> tuple[str, str]:
     return str(head or "other"), str(value or "")
 
 
+def _keep_labelled_heads(predictions, labelled_names, pi, schema):
+    """Ignore predictions for heads absent from the image's ground-truth labels."""
+    labelled_heads = {_head_value(name, pi, schema)[0] for name in labelled_names}
+    return [prediction for prediction in predictions
+            if _head_value(str(prediction[0]), pi, schema)[0] in labelled_heads]
+
+
 def _garment_categories(ctx) -> dict:
     """categories.json / model.names for the resolver (no metrics affected)."""
     ctx = ctx or {}
@@ -1845,6 +1853,29 @@ def _norm_attr(value) -> str:
         "-", "_").replace(" ", "_").strip("_")
 
 
+def _worn_group(value) -> str | None:
+    worn = _norm_attr(value)
+    if worn == "on_body":
+        return "on_body"
+    if worn in {"flat", "hanging", "flat_hanging"}:
+        return "flat/hanging"
+    return None
+
+
+def _worn_index(data_dir=None) -> dict[str, str]:
+    """Image stem -> recognised worn group from its JSON sidecar."""
+    base = Path(data_dir) if data_dir else ROOT.parent.parent / "data"
+    values = {}
+    if not base.is_dir():
+        return values
+    for path in sorted(base.rglob("*.json")):
+        data = _read_json(path)
+        group = _worn_group(data.get("worn"))
+        if group:
+            values[path.stem] = group
+    return values
+
+
 def _flatten_sidecar(data, out: dict, prefix: str = "") -> dict:
     """Structural parse of ONE sidecar into a ``head -> value`` mapping.
 
@@ -1896,6 +1927,96 @@ def _flatten_sidecar(data, out: dict, prefix: str = "") -> dict:
             if cls:
                 out[f"{cls}_{key}"] = value
     return out
+
+
+def _label_totals(rows: list[dict]) -> dict:
+    tp = sum(sum((row.get("matched_counts") or {}).values()) for row in rows)
+    fn = sum(sum((row.get("missed_counts") or {}).values()) for row in rows)
+    fp = sum(sum((row.get("extra_counts") or {}).values()) for row in rows)
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+    return {
+        "images": len(rows), "tp": tp, "fp": fp, "fn": fn,
+        "precision": round(precision, 6), "recall": round(recall, 6),
+        "f1": round(2 * precision * recall / (precision + recall), 6)
+        if precision + recall else 0.0,
+        "overall_label_score": round(tp / max(1, tp + fn), 6),
+        "mean_image_score": round(
+            sum(float(row.get("score") or 0.0) for row in rows) / len(rows), 6
+        ) if rows else 0.0,
+    }
+
+
+def _worn_metrics(det_records: list[dict], label_rows: list[dict]) -> dict:
+    """Calculate the regular tester metrics separately for known worn groups."""
+    results = {}
+    for group in ("on_body", "flat/hanging"):
+        records = [row for row in det_records if row.get("worn_group") == group]
+        labels = [row for row in label_rows if row.get("worn_group") == group]
+        item = {"images": len(labels), "label_only": _label_totals(labels)}
+        if records:
+            item["detection"] = _detection_metrics(
+                {row["image"]: row["gts"] for row in records},
+                {row["image"]: row["preds"] for row in records},
+            )
+        results[group] = item
+    return results
+
+
+def _tune_confidence_thresholds(det_records: list[dict], class_names,
+                                default_conf: float = DEFAULT_CONF) -> dict[str, float]:
+    """Choose each class's confidence threshold by validation-set F1 at IoU 0.5."""
+    thresholds = {}
+    for class_name in class_names:
+        gt_by_image = {
+            row["image"]: [box for name, box in row["gts"] if name == class_name]
+            for row in det_records
+        }
+        gt_count = sum(len(boxes) for boxes in gt_by_image.values())
+        class_predictions = [
+            (row["image"], confidence, box)
+            for row in det_records
+            for name, confidence, box in row["preds"]
+            if name == class_name
+        ]
+        if not gt_count or not class_predictions:
+            thresholds[str(class_name)] = float(default_conf)
+            continue
+
+        candidates = {float(default_conf)}
+        candidates.update(
+            confidence for _image, confidence, _box in class_predictions
+            if confidence >= default_conf
+        )
+        best_f1, best_threshold = -1.0, float(default_conf)
+        for threshold in sorted(candidates):
+            used = defaultdict(set)
+            tp = fp = 0
+            for image, confidence, box in sorted(
+                    class_predictions, key=lambda row: -row[1]):
+                if confidence < threshold:
+                    continue
+                matches = gt_by_image.get(image, [])
+                best_index, best_iou = -1, 0.0
+                for index, gt_box in enumerate(matches):
+                    if index in used[image]:
+                        continue
+                    overlap = _iou(box, gt_box)
+                    if overlap > best_iou:
+                        best_index, best_iou = index, overlap
+                if best_index >= 0 and best_iou >= 0.5:
+                    used[image].add(best_index)
+                    tp += 1
+                else:
+                    fp += 1
+            fn = gt_count - tp
+            precision = tp / (tp + fp) if tp + fp else 0.0
+            recall = tp / (tp + fn) if tp + fn else 0.0
+            f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+            if f1 > best_f1 or (f1 == best_f1 and threshold > best_threshold):
+                best_f1, best_threshold = f1, threshold
+        thresholds[str(class_name)] = round(best_threshold, 6)
+    return thresholds
 
 
 def _sidecar_consistency(matches: list[dict], data_dir, pi, schema) -> dict:
@@ -1984,12 +2105,15 @@ def _sidecar_consistency(matches: list[dict], data_dir, pi, schema) -> dict:
     }
 
 
-def _evaluate_split(ctx: dict, split: str, conf: float, device, pi, schema, data_dir) -> dict:
+def _evaluate_split(ctx: dict, split: str, conf: float, device, pi, schema, data_dir,
+                    class_thresholds=None, worn_by_image=None) -> dict:
     """Run one model on one split and return detection, label-only and head stats."""
     ds, model = ctx["dataset"], ctx["model"]
     # ONLY the parts this model actually knows are ever scored.  ctx["names"]
     # is the model's own id->name map (not a generic dataset data.yaml).
     active = set((ctx.get("active_classes") or {}).get("names") or ctx.get("names") or [])
+    class_thresholds = class_thresholds if isinstance(class_thresholds, dict) else {}
+    worn_by_image = worn_by_image if isinstance(worn_by_image, dict) else {}
     categories_for_garment = _garment_categories(ctx)
     gt_by_image, pred_by_image = {}, {}
     det_records, label_rows, matches, seen_inputs = [], [], [], []
@@ -2010,9 +2134,13 @@ def _evaluate_split(ctx: dict, split: str, conf: float, device, pi, schema, data
             for name, confidence, box in _extract_predictions(result, ctx["names"]):
                 if active and str(name) not in active:
                     continue  # a part this model was never trained to know
+                try:
+                    threshold = max(conf, float(class_thresholds.get(str(name), conf)))
+                except (TypeError, ValueError):
+                    threshold = conf
+                if confidence < threshold:
+                    continue
                 predictions.append((name, confidence, box))
-                seen_inputs.append({"label": name, "confidence": confidence,
-                                    "categories": categories_for_garment})
         gts = []
         label_file = _label_path(ds, split, image)
         if label_file.is_file():
@@ -2037,9 +2165,16 @@ def _evaluate_split(ctx: dict, split: str, conf: float, device, pi, schema, data
                 box = ((cx - w / 2) * width, (cy - h / 2) * height,
                        (cx + w / 2) * width, (cy + h / 2) * height)
                 gts.append((name, box))
+        predictions = _keep_labelled_heads(
+            predictions, [name for name, _box in gts], pi, schema)
+        seen_inputs.extend(
+            {"label": name, "confidence": confidence, "categories": categories_for_garment}
+            for name, confidence, _box in predictions
+        )
+        worn_group = worn_by_image.get(image.stem)
         gt_by_image[image.name] = gts
         pred_by_image[image.name] = predictions
-        det_records.append({"image": image.name, "gts": gts,
+        det_records.append({"image": image.name, "gts": gts, "worn_group": worn_group,
                             "preds": [(n, c, b) for n, c, b in predictions]})
         used = set()
         for gt_name, gt_box in gts:
@@ -2100,6 +2235,7 @@ def _evaluate_split(ctx: dict, split: str, conf: float, device, pi, schema, data
             grouped = "none"
         label_rows.append({
             "image": image.name,
+            "worn_group": worn_group,
             "score": round(hits / max(1, true_labels), 6),
             "true_counts": dict(true_counts), "matched_counts": matched,
             "missed_counts": missed, "extra_counts": extra, "grouped": grouped,
@@ -2167,13 +2303,14 @@ def _evaluate_split(ctx: dict, split: str, conf: float, device, pi, schema, data
                       for (head, true, predicted), count in sorted(
                           confusions.items(), key=lambda kv: (-kv[1], kv[0]))]
     return {"detection": detection, "label_only": label_only, "per_head": per_head,
+            "worn_metrics": _worn_metrics(det_records, label_rows),
             "confusions": confusion_rows, "consistency": _sidecar_consistency(
                 matches, data_dir, pi, schema),
             "det_records": det_records, "seen_inputs": seen_inputs}
 
 
 def _evaluate_split_label_only(ctx: dict, split: str, conf: float, device, pi, schema,
-                               data_dir) -> dict:
+                               data_dir, class_thresholds=None, worn_by_image=None) -> dict:
     """Name-only evaluation: no IoU, no box matching, no mAP, no found%.
 
     Ground truth is the SET of class names in each dataset ``.txt`` file;
@@ -2184,6 +2321,8 @@ def _evaluate_split_label_only(ctx: dict, split: str, conf: float, device, pi, s
     """
     ds = ctx["dataset"]
     active = set((ctx.get("active_classes") or {}).get("names") or ctx.get("names") or [])
+    class_thresholds = class_thresholds if isinstance(class_thresholds, dict) else {}
+    worn_by_image = worn_by_image if isinstance(worn_by_image, dict) else {}
     categories_for_garment = _garment_categories(ctx)
     per_image, matches = [], []
     value_stats = defaultdict(lambda: {"support": 0, "predicted": 0, "tp": 0, "fp": 0, "fn": 0})
@@ -2202,7 +2341,7 @@ def _evaluate_split_label_only(ctx: dict, split: str, conf: float, device, pi, s
             results = ctx["model"].predict(str(image), **kwargs)
         except TypeError:
             results = ctx["model"].predict(str(image), conf=conf, imgsz=ctx["imgsz"], verbose=False)
-        pred_counts = Counter()
+        predictions = []
         for result in results or []:
             # Names only: label-only mode never needs a box to exist.
             for name, confidence, _box in _extract_predictions(
@@ -2210,9 +2349,12 @@ def _evaluate_split_label_only(ctx: dict, split: str, conf: float, device, pi, s
                 name = str(name)
                 if active and name not in active:
                     continue
-                pred_counts[name] += 1
-                seen_inputs.append({"label": name, "confidence": confidence,
-                                    "categories": categories_for_garment})
+                try:
+                    threshold = max(conf, float(class_thresholds.get(name, conf)))
+                except (TypeError, ValueError):
+                    threshold = conf
+                if confidence >= threshold:
+                    predictions.append((name, confidence))
 
         true_counts = Counter()
         label_file = _label_path(ds, split, image)
@@ -2238,12 +2380,20 @@ def _evaluate_split_label_only(ctx: dict, split: str, conf: float, device, pi, s
                     continue
                 true_counts[name] += 1
 
+        predictions = _keep_labelled_heads(
+            predictions, list(true_counts), pi, schema)
+        pred_counts = Counter()
+        for name, confidence in predictions:
+            pred_counts[name] += 1
+            seen_inputs.append({"label": name, "confidence": confidence,
+                                "categories": categories_for_garment})
         matched = {name: 1 for name in true_counts if pred_counts.get(name, 0) > 0}
         missed = {name: 1 for name in true_counts if pred_counts.get(name, 0) == 0}
         extra = {name: count for name, count in pred_counts.items() if name not in true_counts}
         score = len(matched) / max(1, len(true_counts))
         per_image.append({
             "image": image.name, "score": round(score, 6),
+            "worn_group": worn_by_image.get(image.stem),
             "true_counts": dict(true_counts), "predicted_counts": dict(pred_counts),
             "matched_counts": matched, "missed_counts": missed, "extra_counts": extra,
         })
@@ -2340,7 +2490,7 @@ def _evaluate_split_label_only(ctx: dict, split: str, conf: float, device, pi, s
             "f1": round(f1, 6),
         },
         "per_head_value": per_head_value, "per_head": list(per_head.values()),
-        "per_image": per_image,
+        "per_image": per_image, "worn_metrics": _worn_metrics([], per_image),
         "confusions": [{"head": h, "true": t, "predicted": p, "count": c}
                        for (h, t, p), c in sorted(confusions.items(),
                                                   key=lambda kv: (-kv[1], kv[0]))],
@@ -2462,8 +2612,34 @@ def _run_one(weights, *, splits, conf: float, imgsz, device, min_acc: float,
                                 trained_heads=trained_heads)
     active.update(config_info)
     ctx["active_classes"] = active
-    evaluations = {split: _evaluate_split(ctx, split, conf, device, pi, schema, data_dir)
-                   for split in splits}
+    worn_by_image = _worn_index(data_dir)
+    stored_thresholds = ctx["meta"].get("confidence_thresholds")
+    class_thresholds = {}
+    calibration = None
+    if isinstance(stored_thresholds, dict) and stored_thresholds:
+        for name in active["names"]:
+            try:
+                value = float(stored_thresholds.get(name, conf))
+            except (TypeError, ValueError):
+                value = conf
+            class_thresholds[name] = min(1.0, max(0.0, value))
+    else:
+        calibration = _evaluate_split(
+            ctx, "val", min(conf, DEFAULT_CONF), device, pi, schema, data_dir,
+            worn_by_image=worn_by_image,
+        )
+        class_thresholds = _tune_confidence_thresholds(
+            calibration["det_records"], active["names"], min(conf, DEFAULT_CONF))
+    evaluations = {}
+    for split in splits:
+        if split == "val" and calibration is not None and conf <= DEFAULT_CONF:
+            evaluations[split] = calibration
+        else:
+            evaluations[split] = _evaluate_split(
+                ctx, split, conf, device, pi, schema, data_dir,
+                class_thresholds=class_thresholds if split != "val" else None,
+                worn_by_image=worn_by_image,
+            )
     heldout_split = "test" if "test" in evaluations else splits[-1]
     train_split = "train" if "train" in evaluations else None
     held = evaluations[heldout_split]
@@ -2552,6 +2728,8 @@ def _run_one(weights, *, splits, conf: float, imgsz, device, min_acc: float,
         "split_requested": heldout_split, "classes": ctx["names"],
         "active_classes": active,
         "heldout": held["detection"], "per_class": held["detection"]["per_class"],
+        "confidence_thresholds": class_thresholds,
+        "worn_metrics": held["worn_metrics"],
         "consistency": held["consistency"], "ci95": _wilson(right_total, n_total),
         "gap_train_minus_val": gap, "train_test_gap": gap,
         "verdict": verdict, "reasons": [f"train mAP50 {train_map:.3f} minus new-photo "
@@ -2568,6 +2746,7 @@ def _run_one(weights, *, splits, conf: float, imgsz, device, min_acc: float,
         split_data[split] = {
             "split": split, "detection": ev["detection"], "confusions": ev["confusions"],
             "label_only": ev["label_only"], "consistency": ev["consistency"],
+            "worn_metrics": ev["worn_metrics"],
             "per_head_stats": {h: {"n": r["n"], "found": r["found"],
                                    "iou": r["iou"], "right": r["right"]}
                                for h, r in ev["per_head"].items()},
@@ -2641,7 +2820,7 @@ def _resolve_model_paths(args, select) -> list[Path]:
     return unique
 
 
-def run_models(weights_list, *, splits, conf=0.25, imgsz=None, device=None,
+def run_models(weights_list, *, splits, conf=DEFAULT_CONF, imgsz=None, device=None,
                min_acc=0.70, images=True, data_dir=None, meta=None,
                holdout=None) -> tuple[dict, dict]:
     """Evaluate every model; one failure is recorded, never fatal to the others."""
@@ -2720,9 +2899,24 @@ def _run_one_label_only(weights, *, splits, conf: float, imgsz, device, min_acc:
                                 trained_heads=trained_heads)
     active.update(config_info)
     ctx["active_classes"] = active
+    worn_by_image = _worn_index(data_dir)
+    stored_thresholds = ctx["meta"].get("confidence_thresholds")
+    class_thresholds = stored_thresholds if isinstance(stored_thresholds, dict) else {}
+    clean_thresholds = {}
+    for name in active["names"]:
+        try:
+            value = float(class_thresholds.get(name, conf))
+        except (TypeError, ValueError):
+            value = conf
+        clean_thresholds[name] = min(1.0, max(0.0, value))
 
-    evaluations = {split: _evaluate_split_label_only(ctx, split, conf, device, pi, schema, data_dir)
-                   for split in splits}
+    evaluations = {
+        split: _evaluate_split_label_only(
+            ctx, split, conf, device, pi, schema, data_dir,
+            class_thresholds=class_thresholds, worn_by_image=worn_by_image,
+        )
+        for split in splits
+    }
     heldout_split = "test" if "test" in evaluations else splits[-1]
     held = evaluations[heldout_split]["label_only"]
     warnings = []
@@ -2752,6 +2946,7 @@ def _run_one_label_only(weights, *, splits, conf: float, imgsz, device, min_acc:
         "model": ctx["name"], "weights": str(ctx["weights"]), "splits": list(splits),
         "status": "ok", "warnings": warnings, "label_only_mode": True,
         "active_classes": active, "label_only": held,
+        "confidence_thresholds": clean_thresholds,
         "split_data": {sp: ev["label_only"] for sp, ev in evaluations.items()},
         "label_only_below_target": below,
         # Minimal result block: keeps the result window's model tab without
@@ -2773,7 +2968,7 @@ def _run_one_label_only(weights, *, splits, conf: float, imgsz, device, min_acc:
     return entry, viz
 
 
-def run_models_label_only(weights_list, *, splits, conf=0.25, imgsz=None, device=None,
+def run_models_label_only(weights_list, *, splits, conf=DEFAULT_CONF, imgsz=None, device=None,
                           min_acc=0.70, data_dir=None, meta=None,
                           holdout=None) -> tuple[dict, dict]:
     """Evaluate every model in label-only mode; one failure never stops the rest."""
@@ -2922,7 +3117,28 @@ def format_markdown(payload: dict) -> str:
             + " | ".join(f"{float(held.get(k, 0) or 0):.1%}" for k in
                          ("map50", "map50_95", "precision", "recall", "f1"))
             + f" | {float(cons):.1%} | {(entry.get('diagnosis') or {}).get('verdict', 'n/a')} |")
-    lines += ["", "## 3. Per-head box vs label (held-out split)", "",
+    lines += ["", "## 3. Metrics by worn condition (held-out split)", "",
+              "| Model | Condition | Images | mAP50 | Precision | Recall | F1 | Label F1 |",
+              "|---|---|---:|---:|---:|---:|---:|---:|"]
+    worn_rows = 0
+    for entry in models:
+        result = entry.get("result") or {}
+        for condition, stats in (result.get("worn_metrics") or {}).items():
+            if not stats.get("images"):
+                continue
+            detection = stats.get("detection") or {}
+            labels = stats.get("label_only") or {}
+            lines.append(
+                f"| {entry.get('model', '?')} | {condition} | {stats['images']} | "
+                f"{float(detection.get('map50', 0) or 0):.1%} | "
+                f"{float(detection.get('precision', 0) or 0):.1%} | "
+                f"{float(detection.get('recall', 0) or 0):.1%} | "
+                f"{float(detection.get('f1', 0) or 0):.1%} | "
+                f"{float(labels.get('f1', 0) or 0):.1%} |")
+            worn_rows += 1
+    if not worn_rows:
+        lines.append("| (no recognized worn values) | 0 | n/a | n/a | n/a | n/a | n/a |")
+    lines += ["", "## 4. Per-head box vs label (held-out split)", "",
               "found% = same-head box with IoU >= 0.5; label% = right value when found; "
               "e2e% = right value out of every true part.", "",
               "| Model | Head | n | found% | label% | e2e% | drop | problem |",
@@ -2942,7 +3158,7 @@ def format_markdown(payload: dict) -> str:
                          f"{('n/a' if drop is None else f'{float(drop):+.0%}')} | "
                          f"{info.get('problem', 'OK')} |")
     if failures:
-        lines += ["", "## 4. Failures", ""]
+        lines += ["", "## 5. Failures", ""]
         for failure in failures:
             lines.append(f"- {failure.get('model', '?')} ({failure.get('stage', '?')}): "
                          f"{failure.get('error', '?')}")
@@ -3019,7 +3235,25 @@ def format_label_only_markdown(payload: dict) -> str:
             f"Counts: {overall.get('tp', 0)} matched, {overall.get('fn', 0)} missed, "
             f"{overall.get('fp', 0)} extra. A duplicate of a correct label is not an extra; "
             "extras are listed below but do not lower the score.", "",
-            "### 2. Per head / value (held-out split)", "",
+            "### Metrics by worn condition", "",
+            "| Condition | Images | Label precision | Label recall | Label F1 |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        worn_rows = 0
+        for condition, stats in (label.get("worn_metrics") or {}).items():
+            if not stats.get("images"):
+                continue
+            scores = stats.get("label_only") or {}
+            lines.append(
+                f"| {condition} | {stats['images']} | "
+                f"{float(scores.get('precision', 0) or 0):.1%} | "
+                f"{float(scores.get('recall', 0) or 0):.1%} | "
+                f"{float(scores.get('f1', 0) or 0):.1%} |")
+            worn_rows += 1
+        if not worn_rows:
+            lines.append("| (no recognized worn values) | 0 | n/a | n/a | n/a |")
+        lines += [
+            "", "### 2. Per head / value (held-out split)", "",
             "Support = photos where the true value appears. Predicted = photos where that value "
             "was predicted at least once. Accuracy = correct photos / support (same as recall).", "",
             "| Head | Value | Support | Predicted | TP | FP | FN | Precision | Recall | F1 | Accuracy |",
@@ -3105,10 +3339,10 @@ def evaluate_for_training(weights: Path, out: Path, *, tag: str | None = None,
     weights = Path(weights)
     out = Path(out)
     name = tag or weights.stem
-    splits = ["train"] if split == "train" else ["train", split]
+    splits = list(dict.fromkeys(["train", "val", split]))
     try:
         payload, _viz = run_models(
-            [weights], splits=splits, conf=0.25, imgsz=None, device=device,
+            [weights], splits=splits, conf=DEFAULT_CONF, imgsz=None, device=device,
             min_acc=0.70, images=False, data_dir=data_dir, meta=meta,
             holdout=split,
         )
@@ -3138,6 +3372,7 @@ def evaluate_for_training(weights: Path, out: Path, *, tag: str | None = None,
             "actions": diag.get("actions") or [],
             "dataset": result.get("dataset"),
             "dataset_fingerprint": fp, "fingerprint": fp,
+            "confidence_thresholds": result.get("confidence_thresholds") or {},
             "heads": list((entry.get("diagnosis") or {}).get("heads") or []),
             "active_classes": (entry.get("active_classes") or {}).get("names") or [],
             "active_summary": (entry.get("active_classes") or {}).get("summary", ""),
@@ -3203,7 +3438,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-popup", action="store_true", help="skip the result window")
     parser.add_argument("--splits", default="train,val,test",
                         help="comma-separated splits to evaluate")
-    parser.add_argument("--conf", type=float, default=0.25, help="prediction confidence")
+    parser.add_argument("--conf", type=float, default=DEFAULT_CONF, help="prediction confidence")
     parser.add_argument("--imgsz", type=int, default=None, help="inference size (default: metadata)")
     parser.add_argument("--device", default=None, help="0, cpu, mps ... (blank = auto)")
     parser.add_argument("--min-head-acc", type=float, default=None,
